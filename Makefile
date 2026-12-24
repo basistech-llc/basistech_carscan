@@ -5,9 +5,12 @@
 # AWS_REGION=local make pytest                  Local testing
 # AWS_REGION=us-east-2 make sam-deploy          Deployment
 
+# AWS_PROFILE selects Basis SSO. AWS_REGION selects deployment or local services.
+# .envrc also sets OP_BYPASS_AWS for shells with the 1Password AWS wrapper.
 export AWS_PROFILE=basistech
-
-
+BASIS_ACCOUNT := 101576635312
+BASIS_REGION := us-east-2
+BASIS_AWS := command aws --profile basistech --region $(BASIS_REGION) --no-cli-pager
 
 ################################################################
 ## Bring in combined makefile
@@ -60,6 +63,33 @@ upload-brivo-oidc-secret:
 	--secret-string file://secrets/brivo_combined_secrets.json
 
 
-login:
-	echo SSO start URL: https://basistech.awsapps.com/start/#
-	echo SSO region: us-east-1
+.PHONY: login aws-login login-device whoami logout
+aws-login: login
+
+login login-device whoami:
+	@echo 'SSO start URL: https://basistech.awsapps.com/start/#'
+	@echo 'SSO region: us-east-1'
+	@echo 'Profile: basistech  Region: $(BASIS_REGION)'
+	@set -e; arn=; \
+	identity() { $(BASIS_AWS) sts get-caller-identity --query Arn --output text; }; \
+	case "$@" in \
+	  login-device) $(BASIS_AWS) sso login --use-device-code --no-browser ;; \
+	  login) arn=$$(identity 2>&1) || { \
+	    case "$$arn" in \
+	      *"SSO session"*|*"Error when retrieving token"*|*"Token has expired"*) \
+	        $(BASIS_AWS) sso login; arn= ;; \
+	      *) echo "$$arn" >&2; exit 1 ;; \
+	    esac; \
+	  } ;; \
+	esac; \
+	if [ -z "$$arn" ]; then arn=$$(identity); fi; \
+	echo "Identity: $$arn"; \
+	case "$$arn" in \
+	  arn:aws:sts::$(BASIS_ACCOUNT):assumed-role/*) echo "Account: $(BASIS_ACCOUNT)" ;; \
+	  *) echo 'Expected a Basis assumed role. Stopping.' >&2; exit 1 ;; \
+	esac
+
+logout:
+	@printf 'AWS SSO logout clears cached sessions across ALL profiles. Type logout to confirm: '; \
+	read -r answer && [ "$$answer" = logout ] || { echo 'Cancelled.'; exit 1; }; \
+	$(BASIS_AWS) sso logout

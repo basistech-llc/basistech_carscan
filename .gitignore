@@ -13,3 +13,5 @@ dynamodb-local-metadata.json
 src/requirements.txt
 secrets/
 *.json
+.env
+.env.local

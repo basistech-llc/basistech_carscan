@@ -9,10 +9,6 @@ packages = [
     { include = "app", from = "src" },
 ]
 
-[tool.env]
-AWS_PROFILE = "basistech"
-AWS_REGION = "us-east-2"
-
 [tool.poetry.dependencies]
 python = ">=3.13,<3.14"
 boto3 = "^1.40.71"
