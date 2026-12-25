@@ -73,9 +73,60 @@ function showTab(tabName) {
   document.getElementById(`${tabName}-tab`).classList.add('active');
   const activeBtn = document.querySelector(`.tabs button[onclick="showTab('${tabName}')"]`);
   if (activeBtn) activeBtn.classList.add('active');
+  if (tabName === 'usage') loadUsage();
   if (tabName === 'history') loadHistory();
   if (tabName === 'all') renderAllPlatesTable();
 }
+
+let usageRequest = 0;
+
+function usageCost(row) {
+  if (row.calls && row.unpriced === row.calls) return 'Unknown';
+  const cost = Number(row.estimated_usd);
+  return cost > 0 && cost < 0.0001 ? '<$0.0001' : '$' + cost.toFixed(4);
+}
+
+function renderUsage(data, monthly) {
+  const totals = data.totals;
+  const set = (id, value) => { document.getElementById('usage-' + id).textContent = value; };
+  set('count', totals.calls.toLocaleString());
+  set('cost', usageCost(totals));
+  set('unit', monthly ? 'Month' : 'Day');
+  set('status', data.start + ' – ' + data.end + ' · UTC · All users');
+  set('note', (totals.calls ? totals.failed + ' failed · ' + totals.unpriced + ' unpriced' :
+    'No recorded calls') + ' · ' + (totals.elapsed_ms / 1000).toFixed(2) + ' seconds total. ' +
+    (totals.unpriced ? 'Totals exclude unknown costs. ' : '') +
+    (data.rates.source === 'catalog' ? 'Catalog updated ' : 'Fallback rates dated ') + data.rates.as_of + '.');
+  const body = document.getElementById('usage-rows');
+  body.replaceChildren();
+  for (const [period, row] of Object.entries(data.periods).reverse()) {
+    const tr = body.insertRow();
+    for (const text of [period, row.calls, (row.elapsed_ms / 1000).toFixed(2), usageCost(row)]) {
+      tr.insertCell().textContent = text;
+    }
+  }
+}
+
+async function loadUsage() {
+  const id = ++usageRequest;
+  const period = document.getElementById('usage-period').value;
+  const status = document.getElementById('usage-status');
+  const panel = document.getElementById('usage-data');
+  panel.hidden = true;
+  status.textContent = 'Loading usage…';
+  try {
+    const response = await apiCall('api/usage?period=' + period);
+    if (!response.ok) throw new Error('Usage unavailable');
+    const data = await response.json();
+    if (id !== usageRequest) return;
+    renderUsage(data, period === '6m');
+    panel.hidden = false;
+  } catch {
+    if (id === usageRequest) status.textContent = 'Usage unavailable. Select Usage to retry.';
+  }
+}
+
+document.getElementById('usage-period')?.addEventListener('change', loadUsage);
 
 async function post_image(image) {
   showResult("Processing...", "", null);
@@ -225,19 +276,7 @@ async function manualSearch() {
 
   if (res.ok) {
     const { data } = await res.json();
-    console.log("data=",data);
-    var found = false;
-    var show  = "";
-    var show2 = "not found";
-    if (data.result){
-      found = true;
-      show = data.result.firstName + " " + data.result.lastName;
-      if (data.result.phoneNumbers && data.result.phoneNumbers[0]) {
-        show2 += " " + data.result.phoneNumbers[0].number + " ";
-      }
-      show2 += data.result["Auto Registration - Plate Number"];
-    }
-    showResult(show, show2, found);
+    showPlate(data);
   } else {
     showResult("Error", "Could not save manual entry", false);
   }
@@ -262,13 +301,7 @@ async function pollForResult(jobId) {
         clearInterval(poll);
         pollIntervalId = null;
         const data = statusData.data;
-        const found = data.result !== "Unknown" && data.plate !== "NOT_FOUND";
-        const title = formatResultDisplay(data.result);
-        let subtitle = data.plate || '—';
-        if (data.match_pct != null) {
-          subtitle += ` | Match: ${data.match_pct}%`;
-        }
-        showResult(title, subtitle, found);
+        showPlate(data);
       }
     } catch (e) {
       console.error("Polling error", e);
@@ -289,6 +322,14 @@ async function pollForResult(jobId) {
 /**
  * UI Display Helper
  */
+function showPlate(data) {
+  const title = formatResultDisplay(data.result);
+  const readable = Boolean(data.plate && data.plate !== 'NOT_FOUND');
+  const matched = readable && !['Unknown', 'Not found', 'Not in roster',
+    'Roster unavailable', 'Multiple roster matches'].includes(title);
+  showResult(readable ? data.plate : title, readable ? title : '', matched);
+}
+
 function showResult(title, subtitle, isSuccess) {
   console.log(`showResult(${title},${subtitle},${isSuccess});`);
   const box = document.getElementById('result-display');
@@ -403,7 +444,7 @@ async function loadHistory(showAll = false) {
                     ${hasTopMatches ? `<div class="h-matches">Top: ${item.top_matches.slice(0, 3).map(m => escapeHtml(m.plate || m)).join(', ')}</div>` : ''}
                     <div class="h-sub">
                         ${new Date((item.timestamp || 0) * 1000).toLocaleString()}
-                        ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(item.image_key)}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
+                        ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(sk.slice(4))}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
                     </div>
                 </div>
                 <button type="button" class="history-item-delete" onclick="event.stopPropagation(); deleteScan(this.closest('.history-item-swipe').dataset.sk)">

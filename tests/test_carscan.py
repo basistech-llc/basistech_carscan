@@ -2,7 +2,6 @@
 
 import base64
 import json
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -127,6 +126,8 @@ def test_async_s3_handler(s3_event):
     bucket = s3_event["detail"]["bucket"]["name"]
     key    = s3_event["detail"]["object"]["key"]
     email = f"test-{str(uuid.uuid4())}@example.com"
+    key = f"uploads/{time.time_ns() // 1_000_000}-{carscan.uploader_name(email)}.jpg"
+    s3_event["detail"]["object"]["key"] = key
 
     try:
         s3_client.put_object( Bucket=bucket,
@@ -153,12 +154,10 @@ def test_async_s3_handler(s3_event):
                             ScanIndexForward=False,
                             Limit=1 )
     items = response.get("Items", [])
-    if len(items)==0:
-        print("Items not saved to DynamoDB",file=sys.stderr)
-        print("============================================",file=sys.stderr)
-        print(f"Scan of {table}",file=sys.stderr)
-        r = table.scan()
-        print(json.dumps(r,indent=4,default=str),file=sys.stderr)
+    assert items[0]["image_key"] == key and items[0]["plate"] is None
+    assert items[0]["result"] == "Unreadable"
+    s3_client.delete_object(Bucket=bucket, Key=key)
+    table.delete_item(Key={"user_email": email, "sk": f"job#{key}"})
 
 
 def test_canonicalize_brivo_plates():
@@ -296,3 +295,115 @@ def test_delete_scan_api(api_event):
 
     resp = table.get_item(Key={"user_email": user, "sk": sk})
     assert resp.get("Item") is None
+
+
+def test_plate_without_roster_match():
+    detections = json.loads((PLATES_FAKE.parent / "ma_1pnr43.json").read_text())["TextDetections"]
+    candidate = carscan.plate_candidate(detections)
+    assert candidate.plate == "1PNR43"
+    roster = [{"plate": "1PNR48", "name": "Neighbor"}]
+    assert carscan.roster_name(candidate.plate, roster) == "Not in roster"
+    roster.append({"plate": "1pnr 43", "name": "Exact"})
+    assert carscan.roster_name(candidate.plate, roster) == "Exact"
+    assert carscan.plate_candidate([]) is None
+
+
+def test_renamed_upload(api_event):
+    """Follow the stable job through a retry, an authenticated read and deletion."""
+    bucket = os.environ["TEST_BUCKET"]
+    stamp = time.time_ns() // 1_000_000
+    key = f"uploads/{stamp}-test.jpg"
+    dest = f"uploads/{stamp}-001ABC-test.jpg"
+    user = "test@example.com"
+    job = {"user_email": user, "sk": f"job#{key}"}
+    image = b"test image"
+    etag = s3_client.put_object(Bucket=bucket, Key=key, Body=image, Metadata={"user": user})["ETag"]
+    candidate = carscan.Candidate(plate="001ABC", text="001 ABC", confidence=99.8, height=0.1)
+    try:
+        carscan.finish_upload(bucket, key, user, etag, candidate)
+        item = table.get_item(Key=job, ConsistentRead=True)["Item"]
+        assert item["image_key"] == dest and item["plate"] == "001ABC"
+        assert s3_client.get_object(Bucket=bucket, Key=dest)["Body"].read() == image
+        assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=key)["KeyCount"]
+        carscan.handle_s3_event({"bucket": {"name": bucket}, "object": {"key": key}})
+        carscan.handle_s3_event({"bucket": {"name": bucket}, "object": {"key": dest},
+                                 "reason": "CopyObject"})
+        carscan.handle_s3_event({"bucket": {"name": bucket}, "object": {"key": dest}})
+        assert "Item" not in table.get_item(Key={"user_email": user, "sk": f"job#{dest}"})
+        # A retry after a successful copy but before DynamoDB switched keys.
+        s3_client.put_object(Bucket=bucket, Key=key, Body=image, Metadata={"user": user})
+        item["image_key"] = key
+        table.put_item(Item=item)
+        carscan.finish_upload(bucket, key, user, etag, None)
+        assert table.get_item(Key=job, ConsistentRead=True)["Item"]["image_key"] == dest
+        assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=key)["KeyCount"]
+        event = _http_event("GET", "/api/image-url", api_event["headers"])
+        event["queryStringParameters"] = {"key": key}
+        response = lambda_handler(event, {})
+        assert dest in json.loads(response["body"])["url"]
+        event = _http_event("DELETE", "/api/scan", api_event["headers"])
+        event["queryStringParameters"] = {"sk": job["sk"]}
+        assert lambda_handler(event, {})["statusCode"] == 200
+        assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
+        assert "Item" not in table.get_item(Key=job)
+    finally:
+        table.delete_item(Key=job)
+        for path in (key, dest):
+            s3_client.delete_object(Bucket=bucket, Key=path)
+
+
+def test_usage_report(api_event, tmp_path):
+    """Exercise metering in DynamoDB Local and both authenticated date ranges."""
+    from datetime import datetime, timedelta, timezone  # pylint: disable=import-outside-toplevel
+    from decimal import Decimal  # pylint: disable=import-outside-toplevel
+    from app import usage  # pylint: disable=import-outside-toplevel
+
+    now = datetime.now(timezone.utc)
+    event = _http_event("GET", "/api/usage")
+    assert lambda_handler(event, {})["statusCode"] == 401
+    event["headers"] = api_event["headers"]
+    event["queryStringParameters"] = {"period": "30d"}
+    before = json.loads(lambda_handler(event, {})["body"])["totals"]
+    calls = []
+    try:
+        for days in (0, 29, 30, 200):
+            call = usage.Call(started=now - timedelta(days=days), rates=usage.Rates(),
+                              elapsed_ms=125, response_id="private-id")
+            if days:
+                call.outcome = "ok"
+                call.prompt, call.cached, call.output, call.reasoning = 100, 20, 5, 10
+                call.price()
+                assert call.estimated_usd == Decimal("0.000234")
+            calls.append(call)
+            call.save(table)
+            pending = tmp_path / "pending"
+            pending.mkdir(exist_ok=True)
+            (pending / f"{call.call_id}.json").write_text(call.model_dump_json())
+        assert usage.sync_pending(table, pending) == 4
+        assert usage.sync_pending(table, pending) == 0
+        assert (tmp_path / "gemini-prices.json").is_file()
+        response = lambda_handler(event, {})
+        assert "private-id" not in response["body"]
+        data = json.loads(response["body"])
+        assert len(data["periods"]) == 30
+        totals = data["totals"]
+        assert totals["calls"] - before["calls"] == 2
+        assert totals["failed"] - before["failed"] == totals["unpriced"] - before["unpriced"] == 1
+        assert totals["elapsed_ms"] - before["elapsed_ms"] == 250
+        assert Decimal(totals["estimated_usd"]) - Decimal(before["estimated_usd"]) == Decimal("0.000234")
+        event["queryStringParameters"] = {"period": "6m"}
+        monthly = json.loads(lambda_handler(event, {})["body"])
+        assert len(monthly["periods"]) == 6
+        assert monthly["totals"]["calls"] >= 3
+        assert usage.report(table, True, now.date().replace(month=2, day=1)).start.month == 9
+    finally:
+        for call in calls:
+            table.delete_item(Key={"user_email": usage.PARTITION, "sk": f"call#{call.started.isoformat()}#{call.call_id}"})
+
+
+def test_catalog_unit_conversion():
+    from app.usage import Price  # pylint: disable=import-outside-toplevel
+    price = Price.model_validate_json("""{"currencyCode":"USD","rate":{
+      "unitInfo":{"unitDescription":"tokens","unitQuantity":{"value":"1000"}},
+      "tiers":[{"startAmount":{"value":"0"},"listPrice":{"currencyCode":"USD","nanos":1500000}}]}}""")
+    assert price.per_million() == 1.5

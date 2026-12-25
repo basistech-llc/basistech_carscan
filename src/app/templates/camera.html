@@ -13,6 +13,7 @@
             <button onclick="showTab('scan')" class="active">Scanner</button>
             <button onclick="showTab('history')">My History</button>
             <button onclick="showTab('all')">All</button>
+            <button onclick="showTab('usage')">Usage</button>
         </div>
 
         <div id="scan-tab" class="tab-content active">
@@ -52,6 +53,28 @@
             <ul id="history-list"></ul>
             <button id="history-show-all-btn" onclick="loadHistory(true)" style="margin-top:10px; display:none;">Show all</button>
         </div>
+
+        <section id="usage-tab" class="tab-content">
+            <div class="usage-heading">
+                <h2>Gemini usage</h2>
+                <select aria-label="Reporting period" id="usage-period">
+                    <option value="30d">Last 30 days</option>
+                    <option value="6m">Last 6 months</option>
+                </select>
+            </div>
+            <p id="usage-status" role="status"></p>
+            <div id="usage-data" hidden>
+                <div class="usage-summary">
+                    <div>Calls<strong id="usage-count"></strong></div>
+                    <div>Estimated cost<strong id="usage-cost"></strong></div>
+                </div>
+                <p id="usage-note"></p>
+                <table aria-label="Usage by period">
+                    <thead><tr><th id="usage-unit">Day</th><th>Calls</th><th>Seconds</th><th>Est. USD</th></tr></thead>
+                    <tbody id="usage-rows"></tbody>
+                </table>
+            </div>
+        </section>
 
         <div id="all-tab" class="tab-content">
             <input type="text" id="all-plates-search" placeholder="Search plates or names..." class="all-plates-search">

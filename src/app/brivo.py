@@ -5,19 +5,36 @@ import urllib
 import urllib.parse
 from pathlib import Path
 import argparse
+from contextvars import ContextVar
+from getpass import getpass
 from typing import Final
 import logging
 import os
+import shlex
+import sys
+import tomllib
+from tempfile import NamedTemporaryFile
 
 import boto3
 import requests
+from pydantic import BaseModel, ConfigDict, Field
 
 SECRET_PATH = Path(__file__).parent.parent.parent / "secrets" / "brivo_combined_secrets.json"
 DEFAULT_TIMEOUT = 5
+API_KEY_FIELD = "API_KEY"
+API_KEY_HEADER = "api-key"
+AUTH_HEADER = "Authorization"
+ACCESS_TOKEN = "access_token"
+USERS = "/users"
+OFFSET = "offset"
+PAGE_SIZE = "pageSize"
+EXPAND = "expand"
+DATA = "data"
+_cli_key: ContextVar[str | None] = ContextVar("brivo_cli_key", default=None)
 
 # basistech configuration
 
-DOMAIN = 'auth.brivo.com'
+TOKEN_URL = 'https://auth.brivo.com/oauth/token'
 BASE_API = 'https://api.brivo.com/v1/api'
 PLATE_FIELD = "Auto Registration - Plate Number"
 PLATE_CUSTOM_FIELD_ID = 629120  # from your HAR (Auto Registration - Plate Number)
@@ -45,55 +62,87 @@ def get_secrets():
     return raw
 
 def secret(v):
+    if v == API_KEY_FIELD and _cli_key.get() is not None:
+        return _cli_key.get()
     return get_secrets()[v]
 
-def get_token():
-    CLIENT_PASSWORD_ID = secret('CLIENT_PASSWORD_ID')
-    CLIENT_PASSWORD_SECRET = secret('CLIENT_PASSWORD_SECRET')
-    API_KEY = secret('API_KEY')
-    ADMIN_ID = secret('ADMIN_ID')
-    USER_PASSWORD = secret('USER_PASSWORD')
+class Credentials(BaseModel):
+    """The five password-grant fields shared with the deployed Lambda."""
+    model_config = ConfigDict(frozen=True, str_min_length=1, hide_input_in_errors=True)
+    CLIENT_PASSWORD_ID: str = Field(repr=False)
+    CLIENT_PASSWORD_SECRET: str = Field(repr=False)
+    API_KEY: str = Field(repr=False)
+    ADMIN_ID: str = Field(repr=False)
+    USER_PASSWORD: str = Field(repr=False)
 
-    url = f'https://{DOMAIN}/oauth/token'
-    credentials = base64.b64encode(f"{CLIENT_PASSWORD_ID}:{CLIENT_PASSWORD_SECRET}".encode()).decode()
+    @classmethod
+    def configured(cls, username=None, password=None):
+        return cls(CLIENT_PASSWORD_ID=secret("CLIENT_PASSWORD_ID"),
+                   CLIENT_PASSWORD_SECRET=secret("CLIENT_PASSWORD_SECRET"),
+                   API_KEY=secret(API_KEY_FIELD),
+                   ADMIN_ID=username if username is not None else secret("ADMIN_ID"),
+                   USER_PASSWORD=password if password is not None else secret("USER_PASSWORD"))
+
+    def formatted(self):
+        return self.model_dump_json(indent=2) + "\n"
+
+
+def get_token(credentials: Credentials | None = None):
+    creds = credentials or Credentials.configured()
+    basic = base64.b64encode(f"{creds.CLIENT_PASSWORD_ID}:{creds.CLIENT_PASSWORD_SECRET}".encode()).decode()
     headers = {
-        'Authorization': f'Basic {credentials}',
-        'api-key': API_KEY,
+        AUTH_HEADER: f'Basic {basic}',
+        API_KEY_HEADER: creds.API_KEY,
         'Content-type': 'application/x-www-form-urlencoded'
     }
-    params = {'grant_type': 'password', 'username': ADMIN_ID, 'password': USER_PASSWORD}
+    params = {'grant_type': 'password', 'username': creds.ADMIN_ID, 'password': creds.USER_PASSWORD}
 
-    resp = requests.post(url, headers=headers, data=urllib.parse.urlencode(params),timeout=DEFAULT_TIMEOUT)
+    resp = requests.post(TOKEN_URL, headers=headers, data=urllib.parse.urlencode(params),
+                         timeout=DEFAULT_TIMEOUT, allow_redirects=False)
     resp.raise_for_status()
     return resp.json()
 
+
+class BrivoClient:
+    """Share the Lambda password grant and authenticated GET across Brivo callers."""
+
+    def __init__(self, credentials: Credentials | None = None):
+        self.credentials = credentials or Credentials.configured()
+        self.token = self._login()
+
+    def _login(self):
+        token = get_token(self.credentials)[ACCESS_TOKEN]
+        if not token:
+            raise ValueError("Empty access token")
+        return token
+
+    def get(self, endpoint, params):
+        for attempt in range(3):
+            headers = {AUTH_HEADER: f"bearer {self.token}", API_KEY_HEADER: self.credentials.API_KEY}
+            response = requests.get(f"{BASE_API}{endpoint}", headers=headers, params=params,
+                                    timeout=DEFAULT_TIMEOUT, allow_redirects=False)
+            if response.status_code != 401 or attempt == 2:
+                response.raise_for_status()
+                if response.status_code != 200:
+                    raise ValueError("Unexpected Brivo response")
+                return response
+            self.token = self._login()
+        raise RuntimeError("Brivo request failed")
+
+    def users(self, offset, size, expand=False):
+        params = {OFFSET: offset, PAGE_SIZE: size}
+        if expand:
+            params[EXPAND] = "customFields"
+        users = self.get(USERS, params).json()[DATA]
+        if not isinstance(users, list):
+            raise ValueError("Unexpected users response")
+        return users
+
+
 def authenticated_request(method, endpoint, params=None):
-    API_KEY = secret('API_KEY')
-    ACCESS_TOKEN = get_token()['access_token']
-
-    url = f"{BASE_API}{endpoint}"
-
-    try:
-        for _ in range(3):
-            headers = { 'Authorization': f"bearer {ACCESS_TOKEN}", 'api-key': API_KEY }
-            if method.lower() == 'get':
-                r = requests.get(url, headers=headers, params=params, timeout=DEFAULT_TIMEOUT)
-            else:
-                raise ValueError(method)
-
-            if r.ok:
-                return r
-            if r.status_code == 401:
-                logger.info("--> [Auth] Token expired. Refreshing...")
-                ACCESS_TOKEN = get_token()['access_token']
-            else:
-                logger.error("http error: %s %s",r.status_code,r.text)
-                return None
-        logger.error("token failure")
-        return None
-    except Exception as e:      # pylint: disable=broad-exception-caught
-        logger.error("API Error on %s %s",url,e)
-        return None
+    if method.lower() != "get":
+        raise ValueError(method)
+    return BrivoClient().get(endpoint, params)
 
 
 def get_user_detail(user_id):
@@ -102,33 +151,28 @@ def get_user_detail(user_id):
         user_id = user_id['id']
 
     r = authenticated_request('GET',f'/users/{user_id}',
-                              params = {"expand": "customFields,emails,phoneNumbers,credentials"})
-    if not r.ok:
-        return None
+                              params = {EXPAND: "customFields,emails,phoneNumbers,credentials"})
     val = r.json()
     for fields in val.get('customFields',[]):
         val[fields['fieldName']] = fields.get('value')
     return val
 
 def get_all_users(pageSize=100,expand=False):
-    """Generator to get all users"""
+    """Read the paginated roster with one token, expanding custom fields in bulk."""
     offset = 0
+    client = BrivoClient()
     while True:
-        r = authenticated_request('GET','/users', params = {
-            "offset": offset,
-            "pageSize": pageSize, })
-
-        data = r.json()
-        users = data.get("data", [])
+        users = client.users(offset, pageSize, expand)
         if not users:
             return
-
-        for u in users:
+        for user in users:
             if expand:
-                u = get_user_detail(u['id'])
-            yield u
+                for field in user["customFields"]:
+                    if field["fieldName"] == PLATE_FIELD:
+                        user[PLATE_FIELD] = field.get("value")
+            yield user
+        offset += len(users)
 
-        offset += pageSize
 
 def resolve_custom_field_id_by_name_via_public_api(field_name):
     """
@@ -140,12 +184,10 @@ def resolve_custom_field_id_by_name_via_public_api(field_name):
         return _CF_ID_CACHE[key]
 
     # IMPORTANT: this endpoint name is hyphenated, and it returns fieldName (not name)
-    r = authenticated_request("GET", "/custom-fields", params={"offset": 0, "pageSize": 1000})
-    if r is None:
-        raise RuntimeError("GET /custom-fields failed (None).")
+    r = authenticated_request("GET", "/custom-fields", params={OFFSET: 0, PAGE_SIZE: 1000})
 
     payload = r.json()
-    items = payload.get("data", [])
+    items = payload.get(DATA, [])
     for item in items:
         fn = (item.get("fieldName") or "").strip().lower()
         if fn == key:
@@ -181,16 +223,9 @@ def search_users_by_plate_api( plate, *,
 
     filter_expr = f"cf_{int(custom_field_id)}__{operator}:{plate}"
 
-    r = authenticated_request("GET", "/users", params={ "offset": 0,
-                                                        "pageSize": page_size,
-                                                        "expand": expand,
-                                                        "filter": filter_expr })
-    if r is None:
-        return []
+    params = {OFFSET: 0, PAGE_SIZE: page_size, EXPAND: expand, "filter": filter_expr}
+    return authenticated_request("GET", USERS, params=params).json().get(DATA, [])
 
-    payload = r.json()
-    logger.debug("payload=%s",payload)
-    return payload.get("data", [])
 
 def brivo_lookup(plate: str) -> str:
     """
@@ -217,15 +252,138 @@ def dump_all_plates(verbose=False):
     return ret
 
 
+def save_local(credentials: Credentials):
+    """Atomically replace the ignored local file with an owner-only JSON file."""
+    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=SECRET_PATH.parent,
+                            delete_on_close=False) as stream:
+        stream.write(credentials.formatted())
+        stream.close()
+        Path(stream.name).replace(SECRET_PATH)
+    get_secrets.cache_clear()
+
+
+def deployment_secret():
+    """Resolve the same secret ARN used by the default SAM deployment."""
+    config = tomllib.loads((Path(__file__).resolve().parents[2] / "samconfig.toml").read_text())
+    params = config["default"]["deploy"]["parameters"]["parameter_overrides"]
+    arn = next(arg.split("=", 1)[1] for arg in shlex.split(params) if arg.startswith("BrivoApiKeyArn="))
+    if not arn.startswith("arn:aws:secretsmanager:us-east-2:101576635312:secret:brivo-"):
+        raise ValueError("Unexpected Brivo destination")
+    return arn
+
+
+def save_aws(credentials: Credentials, arn: str):
+    session = boto3.Session(profile_name="basistech", region_name="us-east-2")
+    manager = session.client("secretsmanager")
+    payload = credentials.formatted()
+    current = manager.get_secret_value(SecretId=arn)["SecretString"]
+    if current.strip() == payload.strip():
+        return
+    version = manager.put_secret_value(SecretId=arn, SecretString=payload)["VersionId"]
+    saved = manager.get_secret_value(SecretId=arn, VersionId=version, VersionStage="AWSCURRENT")
+    if saved["SecretString"] != payload:
+        raise RuntimeError("AWS verification failed")
+    get_secrets.cache_clear()
+
+
+def confirm(question):
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def offer_save(credentials: Credentials):
+    """Offer independent saves only after both checks have succeeded."""
+    failed = False
+    if confirm(f"Save the five validated fields to {SECRET_PATH}?"):
+        try:
+            save_local(credentials)
+            print("Local credentials saved.")
+        except OSError as exc:
+            print(f"Local save failed ({type(exc).__name__}).")
+            failed = True
+    try:
+        arn = deployment_secret()
+        if confirm(f"Update AWS Secrets Manager {arn} with the same five fields?"):
+            save_aws(credentials, arn)
+            print("AWS credentials verified.")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"AWS update unavailable or unverified ({type(exc).__name__}).")
+        failed = True
+    return int(failed)
+
+
+def check_access(*, username=None, password=None, interactive=False):
+    """Check the configured OAuth grant and a single read without printing secrets."""
+    stage = "OAuth"
+    try:
+        client = BrivoClient(Credentials.configured(username, password))
+        print("OAuth accepted")
+        stage = "Users API"
+        client.users(0, 1)
+        print("Users API accepted")
+    except requests.HTTPError as exc:
+        response = exc.response
+        if response.url == TOKEN_URL:
+            stage = "OAuth"
+        reason = ""
+        try:
+            code = response.json()["error"]
+            if code in ("invalid_grant", "invalid_client", "unauthorized", "invalid_token"):
+                reason = f" ({code})"
+        except (KeyError, TypeError, ValueError):
+            if "Developer Inactive" in response.text:
+                reason = " (Developer Inactive)"
+        print(f"{stage} failed: HTTP {response.status_code}{reason}")
+        if stage == "OAuth" and reason == " (invalid_grant)":
+            print("Brivo rejected the administrator login. Check the administrator username, "
+                  "password and account status. The API key alone cannot authenticate.")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"{stage} failed: {type(exc).__name__}")
+    else:
+        return offer_save(client.credentials) if interactive else 0
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description='Brivo CLI tester',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--api-key", nargs="?", const=True, metavar="KEY",
+                        help="override the saved Brivo API key for this run; omit KEY to prompt")
+    parser.add_argument("--check", action="store_true", help="check OAuth and read access")
+    parser.add_argument("--prompt-login", action="store_true",
+                        help="check access with a temporary administrator username and password")
     parser.add_argument("--dump",  help='dump all license plates and names', action='store_true')
     parser.add_argument('--plate', help='search for a plate')
     parser.add_argument('--name',  help='search for a name')
     parser.add_argument('--op', help='operator', default='eq')
     args = parser.parse_args()
+    if args.prompt_login and (args.dump or args.plate or args.name):
+        parser.error("--prompt-login is for the access check only")
+    if not (args.check or args.prompt_login or args.dump or args.plate or args.name or args.api_key is not None):
+        parser.print_help()
+        return 0
+    key = getpass("Brivo API key: ") if args.api_key is True else args.api_key
+    if key is not None and (not key.strip() or key != key.strip() or not key.isprintable()):
+        parser.error("Invalid API key format")
+    override = _cli_key.set(key)
+    try:
+        if args.prompt_login:
+            username = input("Brivo administrator username: ").strip()
+            password = getpass("Brivo administrator password: ")
+            if not username or not password:
+                parser.error("Both administrator credentials are required")
+            return check_access(username=username, password=password, interactive=sys.stdin.isatty())
+        if args.check or not (args.dump or args.plate or args.name):
+            return check_access(interactive=sys.stdin.isatty())
+        return run_query(args)
+    finally:
+        _cli_key.reset(override)
 
+
+def run_query(args):
     if args.dump:
         for u in get_all_users(expand=True):
             if u.get(PLATE_FIELD):
@@ -239,4 +397,4 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    raise SystemExit(main())

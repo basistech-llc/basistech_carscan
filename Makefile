@@ -45,6 +45,15 @@ local-s3-event:
 dump-scans:
 	aws dynamodb scan  --table-name cala-garage-scans  | cat
 
+# BRIVO_SECRET_ARN is the AWS read fallback when local Brivo credentials are absent.
+.PHONY: brivo-check
+ifeq ($(MAKECMDGOALS),brivo-check)
+override ARGS := $(value ARGS)
+export ARGS
+endif
+brivo-check:
+	@set -f; poetry run python -m src.app.brivo --check $$ARGS
+
 store-and-write-plates:
 	aws sts get-caller-identity # make sure we are still active
 	poetry run python  -m src.app.carscan --store-plates --store-file all_plates.json
@@ -93,3 +102,24 @@ logout:
 	@printf 'AWS SSO logout clears cached sessions across ALL profiles. Type logout to confirm: '; \
 	read -r answer && [ "$$answer" = logout ] || { echo 'Cancelled.'; exit 1; }; \
 	$(BASIS_AWS) sso logout
+
+# GOOGLE_CLOUD_PROJECT selects the billed project. GOOGLE_APPLICATION_CREDENTIALS
+# optionally points ADC to a federation config. ARGS supplies trusted CLI arguments.
+GEMINI_RUN = uv run --no-project --python 3.13 --with 'google-genai==3.12.0' --with 'pydantic>=2.12,<3' --with pillow-heif==1.9.0 --with boto3 --with requests
+.PHONY: gemini-scan gemini-test
+gemini-scan:
+	@$(GEMINI_RUN) python -m tools.gemini_scan $(ARGS)
+
+gemini-test:
+	@$(GEMINI_RUN) --with pytest python -m pytest -c /dev/null -p no:cacheprovider -q tools/test_gemini_scan.py
+
+# GOOGLE_SECRET_ARN points Lambda to the Google secret with pricing_api_key.
+# CARSCAN_PRICING_API_KEY optionally refreshes local rates.
+# Desktop usage always goes to a loopback-only DynamoDB Local client.
+gemini-sync:
+	@$(GEMINI_RUN) python -m tools.gemini_scan --sync
+
+.PHONY: gemini-db
+gemini-db: bin/DynamoDBLocal.jar
+	@mkdir -p var/gemini-db
+	java -Djava.library.path=bin/DynamoDBLocal_lib -jar bin/DynamoDBLocal.jar -sharedDb -dbPath var/gemini-db -port 18430

@@ -6,7 +6,7 @@ body { font-family: -apple-system, system-ui, sans-serif; margin: 0; background:
 
 /* Tabs */
 .tabs { display: flex; border-bottom: 1px solid #ccc; background: #fff; position: sticky; top: 0; z-index: 10; }
-.tabs button { flex: 1; padding: 15px; border: none; background: none; font-size: 16px; font-weight: 500; }
+.tabs button { flex: 1; padding: 14px 6px; border: none; background: none; font-size: 16px; font-weight: 500; }
 .tabs button.active { border-bottom: 3px solid #0056b3; color: #0056b3; }
 
 /* Content */
@@ -142,3 +142,15 @@ input, select { padding: 12px; border: 1px solid #ccc; border-radius: 6px; font-
 .all-plates-table th, .all-plates-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #eee; }
 .all-plates-table thead { position: sticky; top: 0; background: #fff; z-index: 1; box-shadow: 0 2px 0 0 #ccc; }
 .all-plates-table th { font-weight: 600; color: #333; }
+
+/* Signed-in usage report */
+#usage-tab { padding-bottom: 90px; color: #18344b; }
+.usage-heading, .usage-summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.usage-heading h2 { font-size: 19px; }
+.usage-heading select { background: white; color: inherit; border: 1px solid #b7c9d9; border-radius: 7px; padding: 9px; }
+#usage-tab p { font-size: 13px; line-height: 1.5; margin: 12px 0; color: #506378; }
+.usage-summary div { flex: 1; background: #edf5ff; border-radius: 10px; padding: 13px; font-size: 13px; }
+.usage-summary strong { display: block; font-size: clamp(18px, 5vw, 25px); margin-top: 5px; overflow-wrap: anywhere; }
+#usage-tab table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+#usage-tab :is(th,td) { padding: 10px 2px; text-align: right; border-bottom: 1px solid #e1e8ed; }
+#usage-tab :is(th,td):first-child { text-align: left; }

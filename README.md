@@ -19,3 +19,246 @@ Keep optional workstation settings in the ignored `.env.local`.
 Use `AWS_REGION=local make check` for local services without SSO.
 Both SAM deployment targets require `AWS_REGION=us-east-2`, check the Basis
 identity before building, and run checks before deployment.
+
+## Check Brivo access
+
+Run `make brivo-check` for the saved credentials, or use a temporary API key.
+The first command below prompts without echoing the key. The second puts the
+key in shell history and process arguments.
+
+```sh
+make brivo-check ARGS=--api-key
+make brivo-check ARGS='--api-key YOUR_KEY'
+```
+
+To test the key and the current Brivo administrator login together, run
+`make brivo-check ARGS='--api-key --prompt-login'`. Enter the API key, the
+Brivo administrator username and the administrator password when prompted.
+The key and password are hidden. The check uses the configured password-grant
+OAuth client ID and client secret in all cases.
+
+After OAuth and the users API both succeed, an interactive check offers two
+independent updates. Press Enter to decline either. Failed checks and
+noninteractive runs never save changes. To keep the saved API key and
+replace an expired password, run `make brivo-check ARGS=--prompt-login`.
+
+- The local option atomically replaces `secrets/brivo_combined_secrets.json`
+  with a file readable and writable only by its owner.
+- The AWS option targets the Brivo secret named by `BrivoApiKeyArn` in
+  `samconfig.toml` using the Basis SSO profile in Ohio. It needs
+  `secretsmanager:GetSecretValue` and `secretsmanager:PutSecretValue`.
+  It verifies the current version after writing. A failed AWS operation
+  leaves any successful local update in place.
+
+Both store just `CLIENT_PASSWORD_ID`, `CLIENT_PASSWORD_SECRET`, `API_KEY`,
+`ADMIN_ID` and `USER_PASSWORD` as indented JSON. No OAuth tokens or
+three-legged application settings are saved. Local checks read the local
+file first, falling back to the AWS secret in `BRIVO_SECRET_ARN` if absent.
+
+Without `--prompt-login`, the check uses
+`ADMIN_ID` and `USER_PASSWORD`, matching the deployed Lambda. Brivo receives
+the API key in the separate `api-key` header on both requests. The OAuth
+request uses HTTP Basic with the password-grant client ID and secret. The
+users request uses Bearer with the returned access token.
+HTTP 401 with `invalid_grant` indicates a rejected OAuth
+grant and does not establish whether the API key is valid.
+The checker, roster refresh and plate lookup share one authenticated client.
+The check reads at most one user without displaying details or refreshing
+the roster. A failed grant stops the check. If the users API returns 401,
+the client obtains a fresh token and retries up to twice.
+
+## Uploads and the saved roster
+
+The web app uses Rekognition. The scanner and manual lookup read the saved
+DynamoDB roster. Only roster refreshes need Brivo.
+A failed or empty refresh leaves the saved roster intact. A unique exact match
+after normalizing case, spaces and hyphens identifies an owner. Unlisted
+numbers remain visible without being replaced by a similar registered number.
+
+New upload names start with Unix milliseconds and the signed-in uploader's
+sanitized email username. When a plate is read, the app copies the image to
+`uploads/1798200000123-001ABC-simsong.jpg` for example, updates the scan's
+DynamoDB `image_key`, then deletes the original. The job ID remains the initial
+upload key for polling, viewing and deletion. Unreadable images keep their
+original names. Copy events are excluded from recognition. S3 keys now include
+plate numbers and uploader identities, so keep logs and listings private.
+
+## Gemini usage and pricing
+
+The authenticated **Usage** tab shows system-wide calls, failures, elapsed
+seconds and estimated USD. The default view covers today and 29 previous UTC
+dates. The monthly view covers the current month and five preceding months.
+Each attempted call counts once, including failed and unreadable responses.
+Dry runs, invalid files, Rekognition and roster refreshes do not count.
+Unknown charges are excluded and flagged. Historical runs without token
+metadata cannot be reconstructed from the HTML reports.
+
+Desktop tests write **only to DynamoDB Local**, even in a shell configured for
+AWS. The CLI always uses `http://127.0.0.1:18430`, dummy local credentials and
+the local `cala-garage-scans` table. A non-preview run reuses the server or
+starts the repository's DynamoDB Local JAR (Java 17+ required) with persistent
+data under `var/gemini-db/`. It stops only a process it started. To inspect
+desktop data from the local app, keep `make gemini-db` running and set the
+local app's `AWS_ENDPOINT_URL_DYNAMODB` to that URL. Desktop tests never appear
+in the deployed report. Gemini inference itself is still a Google Cloud call.
+
+Each record includes an ID, UTC start, response ID if available, model, elapsed
+milliseconds, outcome, tokens and price snapshot. It excludes filenames, prompts,
+photos, plates and names. A failed local write stays in `var/pending-usage/`.
+The next scan or `make gemini-sync` retries it locally with the same record ID.
+If the JAR is missing, run `make bin/DynamoDBLocal.jar` before the first scan.
+
+For local catalog refreshes set `CARSCAN_PRICING_API_KEY` to a Google Cloud
+Billing API-restricted key. The CLI checks once per active UTC day until
+successful. Without a key it uses saved rates or the published December 25,
+2026 standard global Hydrogen rates. The desktop caches the local snapshot in
+`var/gemini-prices.json`. Estimates exclude credits, discounts and taxes.
+Cached reads are subtracted from ordinary input, and reasoning counts as output.
+
+After deployment, one EventBridge rule runs at 00:00 and 12:00 UTC. It checks
+[Google list prices](https://docs.cloud.google.com/billing/docs/how-to/get-pricing-information-api)
+until one complete snapshot succeeds that UTC day, and refreshes the Brivo roster
+each time. The five-minute heartbeat performs neither operation. Enable
+`cloudbilling.googleapis.com` in the Google project and add a Cloud Billing
+API-restricted key as the top-level `pricing_api_key` field in the existing
+Secrets Manager JSON selected by `GOOGLE_SECRET_ARN`. Preserve the OAuth fields.
+Each job reads the current secret. Both refreshes retain previous data on
+failure and log the failing service. Prices use the [standard online text and
+image SKUs](https://cloud.google.com/skus/sku-groups/gen-ai-gemini-4-hydrogen).
+If text and image rates diverge or tiers change, review the estimator before
+using new rates.
+
+## Local Gemini plate scanner
+
+This experiment runs separately from the deployed Rekognition and Brivo workflow.
+It requires Make and [uv](https://docs.astral.sh/uv/). The first run downloads
+Python 3.13 if needed, the Google Gen AI SDK, Pydantic, and Pillow with HEIF
+support into uv's cache. No Poetry or Lambda dependency changes are required.
+From the repository root, preview the inputs without sending anything to Google.
+
+```sh
+make gemini-scan ARGS='--dry-run --plates all_plates.json data'
+make gemini-test
+```
+
+### Google Cloud setup
+
+The local OAuth client file identifies `visitor-log-468815`. Verify that this is
+the intended Basis project and that billing is enabled before enabling inference.
+Use a separate project if access or billing needs isolation. Leave the existing
+OIDC client and redirect URIs alone. Install the Google Cloud CLI for desktop
+authentication. An administrator can run the API enablement step once.
+
+```sh
+export GOOGLE_CLOUD_PROJECT=visitor-log-468815
+gcloud auth login
+gcloud projects describe "$GOOGLE_CLOUD_PROJECT"
+gcloud billing projects describe "$GOOGLE_CLOUD_PROJECT"
+gcloud services enable aiplatform.googleapis.com --project="$GOOGLE_CLOUD_PROJECT"
+```
+
+The desktop account needs `aiplatform.endpoints.predict` and
+`serviceusage.services.use` on this project. An administrator can use a custom
+role or the broader predefined `roles/aiplatform.user` and
+`roles/serviceusage.serviceUsageConsumer` if appropriate. See
+[Google's access controls](https://docs.cloud.google.com/gemini/platform/models/access-control).
+As the desktop user, choose the authorized account for Application Default
+Credentials (ADC). These commands change local ADC for other applications too.
+Leave `GOOGLE_APPLICATION_CREDENTIALS` unset when using desktop login.
+
+```sh
+gcloud auth application-default login
+gcloud auth application-default set-quota-project "$GOOGLE_CLOUD_PROJECT"
+make gemini-scan ARGS='data/ma_1pnr43.jpeg'
+make gemini-scan ARGS='--plates all_plates.json data/ma_4vn410.jpeg data/ma_evf895.jpeg'
+mkdir -p var
+make gemini-scan ARGS='--plates all_plates.json data' > var/results.jsonl
+```
+
+Use trusted shell
+arguments in `ARGS`, quoting paths containing spaces inside the outer quotes.
+`--project` overrides `GOOGLE_CLOUD_PROJECT`, the target Google project.
+The CLI uses [Gemini Hydrogen](https://docs.cloud.google.com/gemini/platform/models/guides/gemini-4-hydrogen)
+on the global endpoint. Each photo is a separate billable request. Check that
+global processing is approved for these photos and any roster before use.
+Directories are scanned in filename order without recursion. JPEG, PNG, WebP,
+HEIC and HEIF files are rotated according to EXIF and re-encoded as JPEG without
+original metadata. Pixel dimensions are preserved after rotation. Visible details in the entire photo are transmitted.
+
+Omit `--plates` for an independent reading. With it, **every request includes
+the roster hints**. The input is a JSON array such as
+`[{"plate":"001ABC","state":"MA"},{"plate":"ABC123"}]`. The current Brivo
+export lacks states. Only plate and optional two-letter US state or DC are
+used. Names and IDs in separate fields are discarded. The parser drops text
+from the first opening parenthesis, splits commas, ampersands, slashes,
+semicolons and spaced dashes, and removes spaces and hyphens. It skips blanks
+and unsupported numbers. Inspect free-text fields before use, since short
+notes could resemble plates. Hints can bias results. Compare runs with and
+without hints before relying on matches.
+
+Each run writes a local HTML report under `var/plates-TIMESTAMP.html` and
+prints its path to standard error. Use `--html var/review.html` to choose a
+new filename. The timestamped report updates after each photo. When a default
+scan finishes, it also replaces `var/plate-review.html` with the complete report.
+Dry runs and custom filenames leave that latest report alone.
+The browser loads each original file as you scroll and displays it in a
+256 × 256 frame. Select a photo to open the original in a new tab. Keep the
+files in place relative to the report. HEIC previews require browser support.
+Treat the HTML as private because it contains plate numbers and filenames.
+
+Standard output is JSON Lines. A new number can be returned with an unknown
+state. An unreadable response and a processing failure are distinct.
+
+```jsonl
+{"file":"a.jpg","reading":{"readable":true,"plate":"001ABC","state":null}}
+{"file":"b.jpg","reading":{"readable":false,"plate":null,"state":null}}
+{"file":"c.jpg","error":"UnidentifiedImageError"}
+```
+
+A failed file makes the command exit nonzero after processing the batch.
+For HTTP 403 check project access, API enablement and billing. For 404 check
+model availability on the global endpoint. Protect the output like the roster.
+
+### Future AWS Lambda access
+
+Use [Workload Identity Federation for AWS](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds)
+with a dedicated pool and service account. These are proposed administrator
+steps. They grant inference access and are independent of the local CLI.
+Verify the function's actual execution role name and AWS account first.
+Use the role name alone, excluding its IAM path and STS session suffix.
+
+```sh
+AWS_ACCOUNT=101576635312
+ROLE_NAME=REPLACE_WITH_DEDICATED_LAMBDA_ROLE_NAME
+PROJECT=$GOOGLE_CLOUD_PROJECT
+NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
+SA="carscan-inference@$PROJECT.iam.gserviceaccount.com"
+gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com aiplatform.googleapis.com --project="$PROJECT"
+gcloud iam service-accounts create carscan-inference --project="$PROJECT"
+gcloud iam workload-identity-pools create carscan-aws --location=global --project="$PROJECT"
+gcloud iam workload-identity-pools providers create-aws lambda \
+  --project="$PROJECT" --location=global --workload-identity-pool=carscan-aws \
+  --account-id="$AWS_ACCOUNT" \
+  --attribute-mapping="google.subject=assertion.arn,attribute.role=assertion.arn.extract('assumed-role/{role}/')" \
+  --attribute-condition="assertion.arn.startsWith('arn:aws:sts::${AWS_ACCOUNT}:assumed-role/${ROLE_NAME}/')"
+gcloud iam service-accounts add-iam-policy-binding "$SA" --project="$PROJECT" \
+  --role=roles/iam.workloadIdentityUser \
+  --member="principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/carscan-aws/attribute.role/$ROLE_NAME"
+gcloud iam roles create carscanPredict --project="$PROJECT" \
+  --title="CarScan inference" --permissions=aiplatform.endpoints.predict --stage=GA
+gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$SA" \
+  --role="projects/$PROJECT/roles/carscanPredict"
+mkdir -p var
+gcloud iam workload-identity-pools create-cred-config \
+  "projects/$NUMBER/locations/global/workloadIdentityPools/carscan-aws/providers/lambda" \
+  --aws --service-account="$SA" --output-file=var/aws-google.json
+```
+
+Package that trusted external-account configuration with the future Lambda
+integration. Set `GOOGLE_APPLICATION_CREDENTIALS` to its absolute runtime path
+and `GOOGLE_CLOUD_PROJECT` to the target project ID. ADC uses Lambda's temporary
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and
+`AWS_REGION` to establish the role identity. Never copy static keys into the
+function. Allow outbound HTTPS to Google STS, IAM Credentials and the model API.
+Verify from the actual Lambda role with an approved test image and confirm an
+unrelated role cannot impersonate the service account before rollout.

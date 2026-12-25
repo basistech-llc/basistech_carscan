@@ -2,7 +2,7 @@
 
 ## Overview
 
-CarScan is a serverless license plate recognition (LPR) application built on AWS Lambda. It allows users to scan license plates using their mobile device camera, performs optical character recognition (OCR) using AWS Rekognition, and looks up the plate owner in the Brivo access control system.
+CarScan is a serverless license plate recognition (LPR) application built on AWS Lambda. It allows users to scan license plates using their mobile device camera, performs optical character recognition (OCR) using AWS Rekognition, and checks for a unique exact match in the saved DynamoDB roster.
 
 ## System Architecture
 
@@ -30,7 +30,7 @@ Lambda Function (main.py)
     ↓
     Async LPR Processing
     ├─→ AWS Rekognition (text detection)
-    ├─→ Brivo API (user lookup)
+    ├─→ DynamoDB (cached roster lookup)
     └─→ DynamoDB (save result)
 ```
 
@@ -52,7 +52,13 @@ Lambda Function (main.py)
 - **Routing**:
   - HTTP API requests → `APIGatewayHttpResolver`
   - S3 EventBridge events → `handle_s3_event()`
-  - Scheduled events → heartbeat response
+  - Five-minute scheduled event → heartbeat only
+  - Midnight and noon UTC → independent pricing and roster refreshes
+  - Authenticated `GET /api/usage?period=30d|6m` → aggregate Gemini usage
+    from the `llm#gemini` partition. The `prices` row stores standard global
+    rates. Each `call#<UTC time>#<ID>` row stores timing, usage and cost.
+    Desktop writes and retries stay in DynamoDB Local on port 18430.
+    AWS and desktop usage are separate, as is scan history.
 
 #### 3. Authentication (OIDC with Google)
 - **Method**: Google OIDC provider; session stored in `user_session` cookie after login
@@ -66,7 +72,7 @@ Lambda Function (main.py)
   - `GET /api/upload-url`: Generates presigned S3 POST URL with user metadata
   - `GET /api/status/<job_id>`: Polls DynamoDB for scan completion
   - `GET /api/history`: Returns last 50 scans for authenticated user
-  - `POST /api/manual`: Manually enter plate and perform Brivo lookup
+  - `POST /api/manual`: Manually enter plate and check the saved roster
 
 #### 5. Asynchronous Processing
 - **Trigger**: S3 EventBridge notification on object creation
@@ -75,8 +81,10 @@ Lambda Function (main.py)
   1. Retrieve S3 object metadata (user, state)
   2. Call AWS Rekognition `detect_text()` API
   3. Extract plate number from text detections
-  4. Lookup user in Brivo API
-  5. Save result to DynamoDB
+  4. Match against the saved roster without changing the observed number
+  5. Save the result under the original job ID. For a readable plate, copy the
+     photo to `uploads/<unix-ms>-<plate>-<uploader>.jpg`, conditionally update
+     `image_key` in DynamoDB, then remove the source. Ignore copy events.
 
 #### 6. AWS Services
 
@@ -92,20 +100,20 @@ Lambda Function (main.py)
 - **Attributes**:
   - `plate`: Detected plate number
   - `state`: State code (MA, VA, NY, etc.)
-  - `result`: Brivo lookup result (user name or "Unknown")
+  - `result`: Saved roster name or lookup status
   - `timestamp`: Unix timestamp
   - `image_key`: S3 key or "manual"
 
 ##### AWS Rekognition
 - **Service**: Text detection API
 - **Usage**: `detect_text()` on uploaded images
-- **Processing**: Filters text detections by confidence > 90%
+- **Processing**: Selects the tallest alphanumeric line with confidence ≥ 90%. Text detection can mistake unrelated text for a plate.
 
-##### Brivo API Integration
+##### Brivo roster refresh
 - **Module**: `src/app/brivo.py`
-- **Function**: `brivo_lookup(plate, state)`
+- **Function**: `dump_all_plates()`
 - **API**: `https://api.brivo.com/v1/api/users`
-- **Method**: Query by custom field `customField_Plate`
+- **Method**: Refresh the DynamoDB roster from user custom fields
 - **Authentication**: API key from AWS Secrets Manager
 
 ### Data Flow
@@ -121,7 +129,7 @@ Lambda Function (main.py)
 #### Manual Entry Flow
 1. User enters plate number manually
 2. Frontend POSTs to `/api/manual`
-3. Lambda performs Brivo lookup synchronously
+3. Lambda checks the saved DynamoDB roster
 4. Result saved to DynamoDB
 5. Response returned immediately
 
@@ -194,6 +202,6 @@ sam deploy --profile <profile-name>
 1. **Authentication**: Google OIDC is implemented; session cookie has no explicit expiration
 2. **Error Handling**: Minimal error handling and user feedback
 3. **Plate Detection**: Simple confidence threshold; no validation or formatting
-4. **Brivo Integration**: Hardcoded test case (`ABC1234`) in manual entry
+4. **Brivo Integration**: Owner information can become stale between roster refreshes
 5. **Frontend**: No loading states, error messages, or retry logic
 6. **Testing**: Test file has import errors and incomplete coverage

@@ -110,3 +110,23 @@ test('showResult displays processing state correctly', () => {
   assert.strictEqual(resultName.innerText, 'Processing...');
   assert.strictEqual(resultDetails.innerText, 'Analyzing Image...');
 });
+
+test('a readable plate stays visible without an owner', () => {
+  dom.window.showPlate({plate: '001ABC', result: 'Not in roster'});
+  assert.strictEqual(resultName.innerText, '001ABC');
+  assert.strictEqual(resultDetails.innerText, 'Not in roster');
+  assert.ok(!resultDisplay.classList.contains('success'));
+});
+
+test('usage distinguishes unknown costs and lists newest periods first', () => {
+  const doc = dom.window.document;
+  const template = readFileSync(join(__dirname, '../src/app/templates/camera.html'), 'utf8');
+  const section = new JSDOM(template).window.document.getElementById('usage-tab');
+  doc.body.appendChild(doc.importNode(section, true));
+  const row = {calls: 1, unpriced: 1, failed: 1, elapsed_ms: 100, estimated_usd: '0'};
+  dom.window.renderUsage({start:'2026-01-01', end:'2026-02-01', totals:row,
+    periods:{'2026-01':row,'2026-02':row},rates:{source:'published',as_of:'2026-01-01'}}, true);
+  assert.equal(doc.querySelector('#usage-cost').textContent, 'Unknown');
+  assert.equal(doc.querySelector('#usage-rows td').textContent, '2026-02');
+  assert.match(doc.querySelector('#usage-note').textContent, /1 unpriced/);
+});

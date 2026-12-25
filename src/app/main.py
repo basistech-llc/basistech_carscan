@@ -17,6 +17,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from .carscan import router as carscan_router, handle_s3_event
 from . import oidc as oidc_module
+from .carscan import refresh_carscan
 
 __version__ = '0.9.1'
 
@@ -333,6 +334,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
         return handle_s3_event(detail)
 
     if event.get("source") == "aws.events":
+        if event.get("task") == "refresh-carscan":
+            return refresh_carscan()
         return {"warmed": True}
 
     return app.resolve(event, context)

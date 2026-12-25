@@ -112,8 +112,10 @@ Resources:
                 - !Ref GoogleClientSecretArn
                 - !Ref BrivoApiKeyArn
             - Effect: Allow
+              Action: s3:DeleteObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${ImageBucketName}/uploads/*"
+            - Effect: Allow
               Action:
-                - s3:HeadObject
                 - s3:PutObject
                 - s3:GetObject
                 - s3:ListBucket
@@ -127,6 +129,11 @@ Resources:
             ApiId: !Ref MyHttpApi
             Path: /{proxy+}
             Method: ANY
+        RefreshEvent:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 0,12 * * ? *)
+            Input: '{"source":"aws.events","task":"refresh-carscan"}'
         HeartbeatEvent:
           Type: Schedule
           Properties:
@@ -139,6 +146,7 @@ Resources:
               source: [ "aws.s3" ]
               detail-type: [ "Object Created" ]
               detail:
+                reason: ["POST Object", "PutObject", "CompleteMultipartUpload"]
                 bucket:
                   name: [ !Ref ImageBucketName ]
                 object:
