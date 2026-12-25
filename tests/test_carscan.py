@@ -1,6 +1,7 @@
 """Tests for CarScan Lambda functions."""
 
 import base64
+from contextlib import contextmanager
 import json
 import time
 import uuid
@@ -319,6 +320,115 @@ def test_plate_without_roster_match():
     assert carscan.roster_name("1PNR43", roster) == "Exact"
 
 
+@contextmanager
+def fake_gemini(reading, response_id):
+    """Yield a real SDK client and the request bodies its loopback server receives."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"responseId": response_id, "candidates": [{
+                "finishReason": "STOP", "content": {"role": "model", "parts": [{"text": json.dumps(reading)}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10}}).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with genai.Client(vertexai=True, project="offline", location="global",
+                              credentials=Credentials("offline"),
+                              http_options=genai.types.HttpOptions(timeout=3000,
+                                  base_url=f"http://127.0.0.1:{server.server_port}")) as client:
+                yield client, requests
+        finally:
+            server.shutdown()
+
+
+def delete_usage(response_id):
+    """Remove and return the usage records written for one fake response."""
+    records = table.query(KeyConditionExpression=Key("user_email").eq("llm#gemini"), ConsistentRead=True)
+    rows = [row for row in records["Items"] if row.get("response_id") == response_id]
+    for row in rows:
+        table.delete_item(Key={"user_email": row["user_email"], "sk": row["sk"]})
+    return rows
+
+
+def test_interrupted_scan_is_taken_over():
+    """A redelivery leaves a live claim alone, but finishes one whose attempt died."""
+    bucket = os.environ["TEST_BUCKET"]
+    user = f"takeover-{uuid.uuid4().hex}@basistech.com"
+    now = int(time.time())
+    key = f"uploads/{time.time_ns() // 1_000_000}-{carscan.uploader_name(user)}.jpg"
+    job = {"user_email": user, "sk": f"job#{key}"}
+    etag = s3_client.put_object(Bucket=bucket, Key=key, Body=b"photo", Metadata={"user": user})["ETag"]
+    event = {"bucket": {"name": bucket}, "object": {"key": key, "etag": etag}}
+    claim = {**job, "image_key": key, "source_etag": etag, "processing": True, "plate": None, "result": "Processing"}
+    image_key = key
+    try:
+        # The state is outside the US, which must not discard the plate.
+        with fake_gemini({"plate": "ABCD123", "state": "ON", "readable": True}, key) as (client, requests):
+            table.put_item(Item={**claim, "timestamp": now - 5})
+            carscan.handle_s3_event(event, client)
+            assert not requests and table.get_item(Key=job)["Item"]["processing"]
+            table.put_item(Item={**claim, "timestamp": now - 600})
+            carscan.handle_s3_event(event, client)
+            assert len(requests) == 1
+        item = table.get_item(Key=job, ConsistentRead=True)["Item"]
+        image_key = item["image_key"]
+        assert item["plate"] == "ABCD123" and item["state"] is None and "processing" not in item
+        assert item["timestamp"] >= now
+    finally:
+        assert len(delete_usage(key)) == 1
+        table.delete_item(Key=job)
+        for path in (key, image_key):
+            s3_client.delete_object(Bucket=bucket, Key=path)
+
+
+def test_scan_deleted_during_rename_leaves_no_photo():
+    """Finish a rename whose job is already gone, as when the user deletes it midway."""
+    bucket = os.environ["TEST_BUCKET"]
+    user = f"deleted-{uuid.uuid4().hex}@basistech.com"
+    stamp = time.time_ns() // 1_000_000
+    key = f"uploads/{stamp}-{carscan.uploader_name(user)}.jpg"
+    etag = s3_client.put_object(Bucket=bucket, Key=key, Body=b"photo", Metadata={"user": user})["ETag"]
+    carscan.finish_upload(bucket, key, {"user_email": user, "source_etag": etag, "plate": "ABC123", "image_key": key})
+    assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=f"uploads/{stamp}-")["KeyCount"]
+
+
+def test_metering_failure_keeps_scanning(monkeypatch):
+    """Use a table that really does not exist, so both metering calls fail."""
+    from app import usage  # pylint: disable=import-outside-toplevel
+    monkeypatch.setattr(carscan, "table", carscan.dynamodb.Table("missing-table"))
+    rates = carscan.scan_rates()
+    assert rates == usage.Rates()
+    carscan.save_call(usage.Call(rates=rates))
+
+
+def test_history_merges_manual_entries(api_event):
+    """Many uploads must not hide a newer manual entry."""
+    user = f"history-{uuid.uuid4().hex}@basistech.com"
+    now = int(time.time())
+    rows = [{"user_email": user, "sk": f"job#uploads/{(now - 100 + n) * 1000}-x.jpg", "plate": "OLD",
+             "timestamp": now - 100 + n, "image_key": "x"} for n in range(50)]
+    rows.append({"user_email": user, "sk": f"job#manual/{now}", "plate": "NEW", "timestamp": now, "image_key": "manual"})
+    try:
+        with table.batch_writer() as batch:
+            for row in rows:
+                batch.put_item(Item=row)
+        api_event["headers"] = {"Cookie": f"user_session={conftest_module.signed_user_session(user)}"}
+        body = json.loads(lambda_handler(api_event, {})["body"])
+        assert len(body) == 50 and body[0]["plate"] == "NEW"
+        stamps = [row["timestamp"] for row in body]
+        assert stamps == sorted(stamps, reverse=True)
+    finally:
+        with table.batch_writer() as batch:
+            for row in rows:
+                batch.delete_item(Key={"user_email": user, "sk": row["sk"]})
+
+
 def test_renamed_upload(api_event):
     """Follow the stable job through a retry, an authenticated read and deletion."""
     bucket = os.environ["TEST_BUCKET"]
@@ -331,35 +441,12 @@ def test_renamed_upload(api_event):
     etag = s3_client.put_object(Bucket=bucket, Key=key, Body=image, Metadata={"user": user})["ETag"]
     event = {"bucket": {"name": bucket}, "object": {"key": key, "etag": etag}}
     try:
-        requests = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                reading = json.dumps({"plate": "001ABC", "state": "MA", "readable": True})
-                self.wfile.write(json.dumps({"responseId": key, "candidates": [{
-                    "finishReason": "STOP", "content": {"role": "model", "parts": [{"text": reading}]}}],
-                    "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10}}).encode())
-
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                with genai.Client(vertexai=True, project="offline", location="global",
-                                  credentials=Credentials("offline"),
-                                  http_options=genai.types.HttpOptions(timeout=3000,
-                                      base_url=f"http://127.0.0.1:{server.server_port}")) as client:
-                    carscan.handle_s3_event(event, client)
-            finally:
-                server.shutdown()
+        with fake_gemini({"plate": "001ABC", "state": "MA", "readable": True}, key) as (client, requests):
+            carscan.handle_s3_event(event, client)
         assert len(requests) == 1 and base64.b64encode(image) in requests[0]
         assert user.encode() not in requests[0]
-        records = table.query(KeyConditionExpression=Key("user_email").eq("llm#gemini"), ConsistentRead=True)
-        usage, = [row for row in records["Items"] if row.get("response_id") == key]
+        usage, = delete_usage(key)
         assert usage["outcome"] == "ok" and usage["estimated_usd"] > 0
-        table.delete_item(Key={"user_email": usage["user_email"], "sk": usage["sk"]})
         item = table.get_item(Key=job, ConsistentRead=True)["Item"]
         assert item["image_key"] == dest and item["plate"] == "001ABC" and item["state"] == "MA"
         assert s3_client.get_object(Bucket=bucket, Key=dest)["Body"].read() == image

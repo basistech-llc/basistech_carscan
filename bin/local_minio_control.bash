@@ -44,6 +44,7 @@ start_minio() {
         echo creating $DBDIR
         mkdir -p $DBDIR
     fi
+    mkdir -p "$LOGDIR"
     echo "Starting Minio ..."
     $MINIO server $FLAGS $DBDIR > "$LOGDIR/minio.stdout" 2> "$LOGDIR/minio.stderr" &
     echo $! > $PIDFILE # Store the PID in a file

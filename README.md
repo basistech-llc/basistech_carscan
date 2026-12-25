@@ -78,7 +78,8 @@ grant and does not establish whether the API key is valid.
 The checker, roster refresh and plate lookup share one authenticated client.
 The check reads at most one user without displaying details or refreshing
 the roster. A failed grant stops the check. If the users API returns 401,
-the client obtains a fresh token and retries up to twice.
+the client obtains a fresh token and retries up to twice. Connection errors,
+timeouts, HTTP 429 and temporary 5xx responses are also retried up to twice.
 
 ## Refresh both rosters
 
@@ -109,7 +110,8 @@ still stops after 65 seconds.
 
 Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen.
 It sends no roster owner names. A conditional job write prevents duplicate
-delivery from resubmitting the same upload. Failed scans and unreadable
+delivery from resubmitting the same upload. If an attempt dies, a redelivery
+after 60 seconds takes over the job and sends the photo again. Failed scans and unreadable
 photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
 A failed or empty refresh leaves the saved roster intact. A unique exact match

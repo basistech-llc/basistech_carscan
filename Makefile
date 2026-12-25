@@ -87,7 +87,7 @@ login login-device whoami:
 	  login-device) $(BASIS_AWS) sso login --use-device-code --no-browser ;; \
 	  login) arn=$$(identity 2>&1) || { \
 	    case "$$arn" in \
-	      *"SSO session"*|*"Error when retrieving token"*|*"Token has expired"*) \
+	      *"SSO session"*|*"Error loading SSO Token"*|*"Error when retrieving token"*|*"Token has expired"*) \
 	        $(BASIS_AWS) sso login; arn= ;; \
 	      *) echo "$$arn" >&2; exit 1 ;; \
 	    esac; \

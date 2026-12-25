@@ -122,8 +122,7 @@ def test_report_link(tmp_path):
 
 
 @pytest.mark.parametrize("payload", ['{"readable":false,"plate":"XYZ","state":null}',
-                                    '{"readable":true,"plate":"0?","state":"MA"}',
-                                    '{"readable":true,"plate":"ABC","state":"XX"}'])
+                                    '{"readable":true,"plate":"0?","state":"MA"}'])
 def test_contradictory_output(payload):
     with pytest.raises(ValueError):
         scanner.Reading.model_validate_json(payload)

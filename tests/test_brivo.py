@@ -50,6 +50,8 @@ def local_brivo(tmp_path, monkeypatch):
                 self.reply(200, {"id": 1, "customFields": fields})
             elif "expand=" in self.path:
                 self.reply(400, {"error": "invalid expansion"})
+            elif "pageSize=3" in self.path:
+                self.reply(503 if len(calls) == 2 else 200, {"data": []})
             elif "pageSize=2" in self.path:
                 self.reply(200, {"count": 3, "data": [{"id": 1}, {"id": 2}] if "offset=0" in self.path else []})
             elif "pageSize=100" in self.path:
@@ -167,6 +169,11 @@ def test_refresh_progress(local_brivo):
     assert all(headers["Authorization"] == "bearer token-1" for _, headers, _ in local_brivo[1:])
     assert "OAuth accepted" in messages[0] and "offset 1" in messages[-1]
     assert "PRIVATE" not in str(messages)
+
+def test_temporary_failure_is_retried(local_brivo):
+    assert brivo.BrivoClient().users(0, 3) == ([], None)
+    assert [path for path, _, _ in local_brivo] == ["/oauth/token"] + ["/v1/api/users?offset=0&pageSize=3"] * 2
+
 
 def test_incomplete_page_stops_refresh(local_brivo):
     with pytest.raises(ValueError, match="Incomplete"):

@@ -23,15 +23,20 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
-    - name: Start MinIO (Official Image)
-      run: |
-        docker run -d \
-          -p 9000:9000 \
-          -p 9001:9001 \
-          --name minio \
-          -e "MINIO_ROOT_USER=minioadmin" \
-          -e "MINIO_ROOT_PASSWORD=minioadmin" \
-          minio/minio server /data --console-address ":9001"
+    - name: Set up Go (builds MinIO)
+      uses: actions/setup-go@v5
+      with:
+        go-version: 'stable'
+        cache: false
+
+    - name: Cache the MinIO binary
+      uses: actions/cache@v4
+      with:
+        path: bin/minio
+        key: minio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile.dev') }}
+
+    - name: Start MinIO
+      run: make start_local_minio
 
     - name: Wait for minio and localDynamoDB
       run: |
@@ -49,6 +54,7 @@ jobs:
         python -m pip install pipx
         python -m pipx ensurepath
         pipx install poetry
+        pipx install uv
         poetry config virtualenvs.create true
         poetry config virtualenvs.in-project true
 
@@ -75,3 +81,8 @@ jobs:
     - name: Run full test suite
       run: |
         make check
+
+    - name: Test the desktop scanner
+      run: |
+        make bin/DynamoDBLocal.jar
+        make gemini-test

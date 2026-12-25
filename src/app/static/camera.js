@@ -1,6 +1,7 @@
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const UPLOAD_TIMEOUT_SECONDS = 10;
+const MAX_PHOTO_SIDE = 4096; // Stays within the iOS Safari canvas limit
 
 // Abort/cancel support: when [live] is clicked, we stop upload and polling
 let uploadAbortController = null;
@@ -128,13 +129,49 @@ async function loadUsage() {
 
 document.getElementById('usage-period')?.addEventListener('change', loadUsage);
 
-async function post_image(image) {
-  showResult("Processing...", "", null);
+/** Stop the current upload and polling so an older scan cannot replace a newer result. */
+function cancelScan() {
+  uploadAbortController?.abort();
+  uploadAbortController = null;
+  if (pollIntervalId) clearInterval(pollIntervalId);
+  pollIntervalId = null;
+}
 
-  // Abort any previous upload
-  if (uploadAbortController) uploadAbortController.abort();
+/** Re-encode a library photo as an upright JPEG without its metadata (such as location). */
+async function toJpeg(file) {
+  const photo = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(photo.width, photo.height));
+  const target = document.createElement('canvas');
+  target.width = Math.round(photo.width * scale);
+  target.height = Math.round(photo.height * scale);
+  target.getContext('2d').drawImage(photo, 0, 0, target.width, target.height);
+  photo.close();
+  const jpeg = await new Promise(resolve => target.toBlob(resolve, 'image/jpeg', 0.95));
+  if (!jpeg) throw new Error('Photo could not be converted');
+  return jpeg;
+}
+
+async function uploadFromLibrary(file) {
+  cancelScan();
   uploadAbortController = new AbortController();
   const signal = uploadAbortController.signal;
+  showResult("Processing...", "", null);
+  try {
+    const jpeg = await toJpeg(file);
+    if (!signal.aborted) await post_image(jpeg);
+  } catch (err) {
+    if (signal.aborted) return;
+    console.error("Photo conversion error", err);
+    showResult("Failed", "This photo could not be read. Try a JPEG or PNG.", false);
+  }
+}
+
+async function post_image(image) {
+  cancelScan();
+  showResult("Processing...", "", null);
+  const controller = new AbortController();
+  uploadAbortController = controller;
+  const signal = controller.signal;
 
   // 1. Get Presigned URL
   fetch('api/upload-url', { method: "GET", signal })
@@ -157,19 +194,24 @@ async function post_image(image) {
       }
       formData.append('file', image); // must be last
       console.log("formData:", formData);
-      const timeoutId = setTimeout(() => uploadAbortController?.abort(), UPLOAD_TIMEOUT_SECONDS * 1000);
+      const timeoutId = setTimeout(() => controller.abort(new DOMException('Upload timed out', 'TimeoutError')),
+        UPLOAD_TIMEOUT_SECONDS * 1000);
       return fetch(obj.presigned.url, { method: 'POST', body: formData, signal })
-        .then(() => { clearTimeout(timeoutId); return obj.job_id; })
-        .catch(e => { clearTimeout(timeoutId); throw e; });
+        .then(r => {
+          if (!r.ok) throw new Error(`Photo upload rejected: ${r.status}`);
+          return obj.job_id;
+        })
+        .finally(() => clearTimeout(timeoutId));
     })
     .then(jobId => {
       if (signal.aborted || !jobId) return;
       pollForResult(jobId);
     })
     .catch(err => {
-      if (err?.name === 'AbortError') return; // user went live, ignore
+      const timedOut = signal.reason?.name === 'TimeoutError';
+      if (signal.aborted && !timedOut) return; // replaced or cancelled by the user, ignore
       console.error("Upload error", err);
-      showResult("Failed", "", false);
+      showResult("Failed", timedOut ? "The upload timed out. Try again." : "", false);
     });
 }
 
@@ -221,15 +263,7 @@ async function captureAndScan() {
 
 // Used when [live] button is clicked: cancel upload, resume video
 function goLive() {
-  // Abort in-progress upload and stop polling
-  if (uploadAbortController) {
-    uploadAbortController.abort();
-    uploadAbortController = null;
-  }
-  if (pollIntervalId) {
-    clearInterval(pollIntervalId);
-    pollIntervalId = null;
-  }
+  cancelScan();
 
   // Switch back to video view
   canvas.style.display = 'none';
@@ -254,7 +288,7 @@ function goLive() {
   input.addEventListener('change', function () {
     const file = input.files && input.files[0];
     if (file && file.type.startsWith('image/')) {
-      post_image(file);
+      uploadFromLibrary(file);
     }
     input.value = '';
   });
@@ -265,6 +299,7 @@ async function manualSearch() {
   const text = document.getElementById('manual-plate').value;
   if(!text) return;
 
+  cancelScan();
   showResult("Processing...", "Checking manual entry...", null);
 
   const res = await apiCall('api/manual', {

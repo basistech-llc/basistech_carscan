@@ -39,6 +39,9 @@ s3_client = boto3.client("s3")
 dynamodb  = boto3.resource("dynamodb", region_name=os.getenv('AWS_REGION'))
 table     = dynamodb.Table(os.getenv("TABLE_NAME","cala-garage-scans"))
 
+# A scan still processing after this long is reported as timed out and may be retried.
+SCAN_TIMEOUT_SECONDS = 60
+
 ################################################################
 # Datbase Routines
 
@@ -192,7 +195,7 @@ def get_scan_status() -> Dict[str, Any]:
 
     item = response.get("Item")
     if not item or item.get("processing"):
-        if item and time.time() - int(item["timestamp"]) > 60:
+        if item and time.time() - int(item["timestamp"]) > SCAN_TIMEOUT_SECONDS:
             return {"status": "complete", "data": {"result": "Scan timed out"}}
         return {"status": "pending"}
 
@@ -218,12 +221,17 @@ def get_user_history() -> list:
         return []
     show_all = router.current_event.query_string_parameters.get("show_all") == "1"
     limit = 500 if show_all else 50
-    resp = table.query(
-        KeyConditionExpression=Key("user_email").eq(user),
-        ScanIndexForward=False,
-        Limit=limit,
-    )
-    items = resp.get("Items", [])
+    # Upload keys sort ahead of manual keys, so read each kind and merge by time.
+    items = []
+    for prefix in ("job#uploads/", "job#manual/"):
+        resp = table.query(
+            KeyConditionExpression=Key("user_email").eq(user) & Key("sk").begins_with(prefix),
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        items.extend(resp.get("Items", []))
+    items.sort(key=lambda it: it.get("timestamp", 0), reverse=True)
+    items = items[:limit]
     cutoff = int(time.time()) - (30 * 24 * 3600)  # 30 days ago
     if not show_all:
         items = [it for it in items if it.get("timestamp", 0) >= cutoff]
@@ -233,7 +241,7 @@ def get_user_history() -> list:
         it["plate_display"] = " ".join(filter(None, (it.get("state"), it.get("plate")))) or "—"
         if it.get("processing"):
             it["status"] = "pending"
-            if time.time() - int(it["timestamp"]) > 60:
+            if time.time() - int(it["timestamp"]) > SCAN_TIMEOUT_SECONDS:
                 it.update(status="failed", result_display="Scan timed out")
             continue
         it["status"] = "manual" if it.get("image_key") == "manual" else "complete"
@@ -361,13 +369,30 @@ def manual_entry() -> Dict[str, Any]:
     return {"status": "complete", "data": item}
 
 
+def scan_rates():
+    """Metering is secondary, so unavailable prices must not stop a scan."""
+    try:
+        return usage.current_rates(table)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Using published rates (%s)", type(exc).__name__)
+        return usage.Rates()
+
+
+def save_call(call):
+    """Log a lost usage record instead of discarding the reading it describes."""
+    try:
+        call.save(table)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Usage record %s not saved (%s)", call.call_id, type(exc).__name__)
+
+
 def scan_upload(photo, item, client=None):
     """Send just the JPEG and optional plate hints. Keep model errors distinct."""
     from . import gemini  # pylint: disable=import-outside-toplevel
     roster = get_all_plates()
     hints, _ = gemini.normalize([gemini.Hint(plate=row["plate"]) for row in roster])
     prompt = gemini.prompt_for(hints)
-    rates = usage.current_rates(table)
+    rates = scan_rates()
     session = nullcontext(client) if client is not None else gemini.client_for(os.environ["GOOGLE_CLOUD_PROJECT"], 35000)
     with session as model:
         call = usage.Call(rates=rates)
@@ -378,7 +403,7 @@ def scan_upload(photo, item, client=None):
             call.outcome = type(exc).__name__
             raise
         finally:
-            call.save(table)
+            save_call(call)
     item.update(plate=reading.plate, state=reading.state, result="Unreadable")
     if reading.plate:
         item["result"] = roster_name(reading.plate, roster) if roster else "Roster unavailable"
@@ -403,9 +428,17 @@ def finish_upload(bucket, key, item):
             existing = s3_client.head_object(Bucket=bucket, Key=destination)
             if existing["ETag"] != etag or existing["Metadata"].get("user") != user:
                 raise
-        table.update_item(Key=job, UpdateExpression="SET image_key = :dest",
-                          ConditionExpression="source_etag = :etag AND image_key IN (:src, :dest)",
-                          ExpressionAttributeValues={":dest": destination, ":src": key, ":etag": etag})
+        try:
+            table.update_item(Key=job, UpdateExpression="SET image_key = :dest",
+                              ConditionExpression="source_etag = :etag AND image_key IN (:src, :dest)",
+                              ExpressionAttributeValues={":dest": destination, ":src": key, ":etag": etag})
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            if "Item" in table.get_item(Key=job, ConsistentRead=True):
+                raise
+            # The user deleted this scan during the rename, so keep neither copy.
+            for path in (destination, key):
+                s3_client.delete_object(Bucket=bucket, Key=path)
+            return
     elif item["image_key"] != destination:
         return
     s3_client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
@@ -430,10 +463,16 @@ def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
     if detail["object"].get("etag", etag).strip('"') != etag.strip('"'):
         return
     job = {"user_email": user, "sk": f"job#{key}"}
-    item = {**job, "image_key": key, "timestamp": int(time.time()), "plate": None,
+    claimed = int(time.time())
+    item = {**job, "image_key": key, "timestamp": claimed, "plate": None,
             "source_etag": etag, "processing": True, "result": "Processing"}
     try:
-        table.put_item(Item=item, ConditionExpression="attribute_not_exists(sk)")
+        # Take over a claim left by an attempt that died, but never one still in progress.
+        table.put_item(Item=item, ConditionExpression="attribute_not_exists(sk) OR "
+                       "(processing = :busy AND source_etag = :etag AND #claimed < :expired)",
+                       ExpressionAttributeNames={"#claimed": "timestamp"},
+                       ExpressionAttributeValues={":busy": True, ":etag": etag,
+                                                  ":expired": claimed - SCAN_TIMEOUT_SECONDS})
     except table.meta.client.exceptions.ConditionalCheckFailedException:
         previous = table.get_item(Key=job, ConsistentRead=True).get("Item")
         if previous and previous.get("source_etag") == etag and not previous.get("processing"):
@@ -448,8 +487,10 @@ def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
         logger.error("Scan failed (%s)", type(exc).__name__)
         item["result"] = "Scan failed"
     del item["processing"]
-    table.put_item(Item=item, ConditionExpression="processing = :busy AND source_etag = :etag",
-                   ExpressionAttributeValues={":busy": True, ":etag": etag})
+    # The claim time stops a superseded attempt from overwriting its replacement.
+    table.put_item(Item=item, ConditionExpression="processing = :busy AND source_etag = :etag AND #claimed = :claimed",
+                   ExpressionAttributeNames={"#claimed": "timestamp"},
+                   ExpressionAttributeValues={":busy": True, ":etag": etag, ":claimed": claimed})
     finish_upload(bucket, key, item)
 
 

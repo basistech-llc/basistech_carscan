@@ -22,6 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 SECRET_PATH = Path(__file__).parent.parent.parent / "secrets" / "brivo_combined_secrets.json"
 DEFAULT_TIMEOUT = 5
+MAX_ATTEMPTS = 3
+MAX_RETRY_DELAY = 10
+TRANSIENT_STATUS = (429, 500, 502, 503, 504)
 API_KEY_FIELD = "API_KEY"
 API_KEY_HEADER = "api-key"
 AUTH_HEADER = "Authorization"
@@ -121,16 +124,28 @@ class BrivoClient:
         return token
 
     def get(self, endpoint, params):
-        for attempt in range(3):
+        """Renew a rejected token and ride out brief failures, so one bad reply cannot end a refresh."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             headers = {AUTH_HEADER: f"bearer {self.token}", API_KEY_HEADER: self.credentials.API_KEY}
-            response = self.session.get(f"{BASE_API}{endpoint}", headers=headers, params=params,
-                                    timeout=DEFAULT_TIMEOUT, allow_redirects=False)
-            if response.status_code != 401 or attempt == 2:
-                response.raise_for_status()
-                if response.status_code != 200:
-                    raise ValueError("Unexpected Brivo response")
-                return response
-            self.token = self._login()
+            try:
+                response = self.session.get(f"{BASE_API}{endpoint}", headers=headers, params=params,
+                                        timeout=DEFAULT_TIMEOUT, allow_redirects=False)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == MAX_ATTEMPTS:
+                    raise
+                time.sleep(attempt)
+                continue
+            if attempt < MAX_ATTEMPTS and response.status_code == 401:
+                self.token = self._login()
+                continue
+            if attempt < MAX_ATTEMPTS and response.status_code in TRANSIENT_STATUS:
+                wait = response.headers.get("Retry-After", "")
+                time.sleep(min(int(wait), MAX_RETRY_DELAY) if wait.isdecimal() else attempt)
+                continue
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("Unexpected Brivo response")
+            return response
         raise RuntimeError("Brivo request failed")
 
     def users(self, offset, size):

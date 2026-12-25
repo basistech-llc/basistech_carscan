@@ -29,9 +29,9 @@ wait_dynamodb_local() {
 # Function to start DynamoDB Local
 start_dynamodb_local() {
     # Check if DynamoDBLocal is already running
-    if pgrep -f "DynamoDBLocal.jar" > /dev/null
+    # Look at the port, since the desktop tools run another copy on port 18430
+    if curl -s http://localhost:8000/ > /dev/null
     then
-        wait_dynamodb_local
         echo "DynamoDB Local is already running."
         exit 0
     fi
@@ -74,7 +74,7 @@ stop_dynamodb_local() {
         fi
     else
         echo "No $PIDFILE file found. Checking for running process with pgrep."
-        PID=$(pgrep -f "DynamoDBLocal.jar" || exit 0)
+        PID=$(pgrep -f "DynamoDBLocal.jar $FLAGS" || exit 0)
         if [ -n "$PID" ]; then
             echo "Found running DynamoDB Local (PID: $PID) using pgrep. Stopping..."
             kill $PID
@@ -103,7 +103,7 @@ case "$1" in
         start_dynamodb_local
         ;;
     status)
-        if pgrep -f "DynamoDBLocal.jar" > /dev/null
+        if pgrep -f "DynamoDBLocal.jar $FLAGS" > /dev/null
         then
             echo "DynamoDB Local is running."
         else

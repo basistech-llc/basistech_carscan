@@ -130,3 +130,65 @@ test('usage distinguishes unknown costs and lists newest periods first', () => {
   assert.equal(doc.querySelector('#usage-rows td').textContent, '2026-02');
   assert.match(doc.querySelector('#usage-note').textContent, /1 unpriced/);
 });
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const reply = (data, status = 200) => Promise.resolve({ ok: status < 400, status, json: async () => data });
+
+/** Route the page's requests, letting each test choose how S3 and the status API respond. */
+function serve({ s3 = () => reply({}), status = () => reply({ status: 'pending' }) }) {
+  const sent = [];
+  dom.window.fetch = (url, options = {}) => {
+    sent.push(String(url));
+    if (String(url).includes('upload-url')) {
+      return reply({ job_id: 'job', presigned: { url: 'https://s3.example/', fields: {} } });
+    }
+    if (String(url).startsWith('https://s3.example/')) return s3(options);
+    if (String(url).includes('api/status')) return status();
+    return reply({ data: { plate: 'XYZ789', result: 'Typed Owner' } });
+  };
+  return sent;
+}
+
+test('a rejected photo upload fails at once', async () => {
+  const sent = serve({ s3: () => reply({}, 403) });
+  dom.window.post_image(new dom.window.Blob(['x']));
+  await pause(50);
+  assert.strictEqual(resultName.innerText, 'Failed');
+  assert.ok(!sent.some(url => url.includes('api/status')));
+});
+
+test('a stalled photo upload reports the timeout', async () => {
+  const original = dom.window.setTimeout;
+  dom.window.setTimeout = (callback, ms) => original.call(dom.window, callback, ms / 500);
+  try {
+    serve({ s3: ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason));
+    }) });
+    dom.window.post_image(new dom.window.Blob(['x']));
+    await pause(150);
+    assert.strictEqual(resultName.innerText, 'Failed');
+    assert.match(resultDetails.innerText, /timed out/);
+  } finally {
+    dom.window.setTimeout = original;
+  }
+});
+
+test('an older scan cannot replace a manual entry', async () => {
+  serve({ status: () => reply({ status: 'complete', data: { plate: 'ABC123', result: 'Scanned Owner' } }) });
+  const input = dom.window.document.createElement('input');
+  input.id = 'manual-plate';
+  input.value = 'XYZ789';
+  dom.window.document.body.appendChild(input);
+  dom.window.pollForResult('job');
+  await dom.window.manualSearch();
+  await pause(1200);
+  assert.strictEqual(resultName.innerText, 'XYZ789');
+});
+
+test('an unreadable library photo is reported and never uploaded', async () => {
+  const sent = serve({});
+  dom.window.createImageBitmap = () => Promise.reject(new Error('unsupported'));
+  await dom.window.uploadFromLibrary(new dom.window.Blob(['x']));
+  assert.strictEqual(resultName.innerText, 'Failed');
+  assert.deepStrictEqual(sent, []);
+});

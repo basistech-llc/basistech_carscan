@@ -43,11 +43,11 @@ class Reading(BaseModel):
 
     @model_validator(mode="after")
     def check_fields(self):
-        if self.state is not None and self.state not in STATES:
-            raise ValueError("Invalid state")
         if self.readable:
             if not self.plate or not re.fullmatch("[A-Z0-9]{1,10}", self.plate):
                 raise ValueError("Invalid plate")
+            if self.state not in STATES:
+                self.state = None  # Keep a readable plate from Canada or a territory.
         elif self.plate is not None or self.state is not None:
             raise ValueError("Unexpected fields on unreadable result")
         return self
