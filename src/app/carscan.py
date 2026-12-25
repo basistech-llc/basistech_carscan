@@ -275,17 +275,28 @@ def delete_scan() -> Dict[str, Any]:
             content_type="application/json",
             body=json.dumps({"error": "Not found"}),
         )
-    image_key = item.get("image_key")
-    bucket = os.environ["BUCKET_NAME"]
-    if image_key and image_key != "manual":
-        try:
-            s3_client.delete_object(Bucket=bucket, Key=image_key)
-            logger.info("Deleted S3 object: bucket=%s key=%s user=%s", bucket, image_key, user)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.warning("S3 delete failed (object may not exist): %s", exc)
-    table.delete_item(Key={"user_email": user, "sk": sk})
-    logger.info("Deleted scan: user=%s sk=%s image_key=%s", user, sk, image_key)
+    delete_scan_item(os.environ["BUCKET_NAME"], item)
     return {"deleted": True}
+
+
+def delete_scan_item(bucket, item):
+    """Keep the row retryable until S3 succeeds, following a concurrent rename."""
+    job = {"user_email": item["user_email"], "sk": item["sk"]}
+    while item:
+        image = item.get("image_key")
+        if image and image != "manual":
+            source = job["sk"].removeprefix("job#")
+            if source != image and source.startswith("uploads/") and item.get("source_etag"):
+                # The rename may have committed without removing its original.
+                s3_client.delete_object(Bucket=bucket, Key=source, IfMatch=item["source_etag"])
+            s3_client.delete_object(Bucket=bucket, Key=image)
+        try:
+            table.delete_item(Key=job, ConditionExpression="attribute_not_exists(image_key) OR image_key = :image",
+                              ExpressionAttributeValues={":image": image})
+            return
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            # finish_upload moved the image after our read. Delete its new key too.
+            item = table.get_item(Key=job, ConsistentRead=True).get("Item")
 
 
 @router.get("/image-url")

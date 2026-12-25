@@ -2,7 +2,7 @@
  * Minimal tests for camera.js using Node.js built-in test runner
  */
 
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert';
 import { JSDOM } from 'jsdom';
 import { readFileSync } from 'fs';
@@ -157,28 +157,58 @@ test('a rejected photo upload fails at once', async () => {
   assert.ok(!sent.some(url => url.includes('api/status')));
 });
 
-test('a stalled photo upload reports the timeout', async () => {
-  const original = dom.window.setTimeout;
-  dom.window.setTimeout = (callback, ms) => original.call(dom.window, callback, ms / 500);
-  try {
-    serve({ s3: ({ signal }) => new Promise((_, reject) => {
-      signal.addEventListener('abort', () => reject(signal.reason));
-    }) });
-    dom.window.post_image(new dom.window.Blob(['x']));
-    await pause(150);
-    assert.strictEqual(resultName.innerText, 'Failed');
-    assert.match(resultDetails.innerText, /timed out/);
-  } finally {
-    dom.window.setTimeout = original;
+for (const stage of ['signing', 'upload']) {
+  test(`a stalled ${stage} request reports the timeout`, async () => {
+    const original = dom.window.setTimeout;
+    dom.window.setTimeout = (callback, ms) => original.call(dom.window, callback, ms / 500);
+    try {
+      const stall = ({ signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+      serve({ s3: stall });
+      if (stage === 'signing') dom.window.fetch = (_, options) => stall(options);
+      await dom.window.post_image(new dom.window.Blob(['x']));
+      assert.strictEqual(resultName.innerText, 'Failed');
+      assert.match(resultDetails.innerText, /timed out/);
+    } finally {
+      dom.window.setTimeout = original;
+    }
+  });
+}
+
+const input = dom.window.document.createElement('input');
+input.id = 'manual-plate';
+input.value = 'XYZ789';
+dom.window.document.body.appendChild(input);
+
+test('a delayed manual response cannot overwrite a newer lookup', async () => {
+  let finish;
+  dom.window.fetch = () => new Promise(resolve => { finish = resolve; });
+  const first = dom.window.manualSearch();
+  serve({});
+  await dom.window.manualSearch();
+  finish(await reply({ data: { plate: 'STALE', result: 'Old Owner' } }));
+  await first;
+  assert.strictEqual(resultName.innerText, 'XYZ789');
+});
+
+test('returning to live video discards a frame still being encoded', async () => {
+  for (const id of ['timestamp-overlay', 'scan-btn']) {
+    const element = dom.window.document.createElement('div');
+    element.id = id;
+    dom.window.document.body.appendChild(element);
   }
+  const sent = serve({});
+  let encode;
+  canvas.toBlob = callback => { encode = callback; };
+  await dom.window.captureAndScan();
+  dom.window.goLive();
+  encode(new dom.window.Blob(['x']));
+  assert.deepStrictEqual(sent, []);
 });
 
 test('an older scan cannot replace a manual entry', async () => {
   serve({ status: () => reply({ status: 'complete', data: { plate: 'ABC123', result: 'Scanned Owner' } }) });
-  const input = dom.window.document.createElement('input');
-  input.id = 'manual-plate';
-  input.value = 'XYZ789';
-  dom.window.document.body.appendChild(input);
   dom.window.pollForResult('job');
   await dom.window.manualSearch();
   await pause(1200);
@@ -192,3 +222,5 @@ test('an unreadable library photo is reported and never uploaded', async () => {
   assert.strictEqual(resultName.innerText, 'Failed');
   assert.deepStrictEqual(sent, []);
 });
+
+after(() => dom.window.close());

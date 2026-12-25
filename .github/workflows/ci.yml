@@ -13,12 +13,6 @@ jobs:
       AWS_REGION: local
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
-    services:
-      dynamodb:
-        image: amazon/dynamodb-local
-        ports:
-          - 8000:8000
-
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -34,14 +28,6 @@ jobs:
       with:
         path: bin/minio
         key: minio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile.dev') }}
-
-    - name: Start MinIO
-      run: make start_local_minio
-
-    - name: Wait for minio and localDynamoDB
-      run: |
-        bin/local_dynamodb_control.bash wait
-        bin/local_minio_control.bash wait
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -84,5 +70,4 @@ jobs:
 
     - name: Test the desktop scanner
       run: |
-        make bin/DynamoDBLocal.jar
         make gemini-test

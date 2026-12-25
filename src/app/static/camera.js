@@ -4,7 +4,7 @@ const UPLOAD_TIMEOUT_SECONDS = 10;
 const MAX_PHOTO_SIDE = 4096; // Stays within the iOS Safari canvas limit
 
 // Abort/cancel support: when [live] is clicked, we stop upload and polling
-let uploadAbortController = null;
+let scanController = null;
 let pollIntervalId = null;
 
 // Timestamp overlay on live preview
@@ -131,8 +131,8 @@ document.getElementById('usage-period')?.addEventListener('change', loadUsage);
 
 /** Stop the current upload and polling so an older scan cannot replace a newer result. */
 function cancelScan() {
-  uploadAbortController?.abort();
-  uploadAbortController = null;
+  scanController?.abort();
+  scanController = null;
   if (pollIntervalId) clearInterval(pollIntervalId);
   pollIntervalId = null;
 }
@@ -152,67 +152,51 @@ async function toJpeg(file) {
 }
 
 async function uploadFromLibrary(file) {
-  cancelScan();
-  uploadAbortController = new AbortController();
-  const signal = uploadAbortController.signal;
-  showResult("Processing...", "", null);
+  const controller = beginScan();
   try {
     const jpeg = await toJpeg(file);
-    if (!signal.aborted) await post_image(jpeg);
-  } catch (err) {
-    if (signal.aborted) return;
-    console.error("Photo conversion error", err);
-    showResult("Failed", "This photo could not be read. Try a JPEG or PNG.", false);
+    if (!controller.signal.aborted) await post_image(jpeg, controller);
+  } catch {
+    if (!controller.signal.aborted) showResult("Failed", "This photo could not be read. Try a JPEG or PNG.", false);
   }
 }
 
-async function post_image(image) {
+function beginScan(details = "") {
   cancelScan();
-  showResult("Processing...", "", null);
-  const controller = new AbortController();
-  uploadAbortController = controller;
-  const signal = controller.signal;
+  scanController = new AbortController();
+  showResult("Processing...", details, null);
+  return scanController;
+}
 
-  // 1. Get Presigned URL
-  fetch('api/upload-url', { method: "GET", signal })
-    .then(r => {
-      if (r.status === 401) window.location.reload(); // Auth check
-      if (!r.ok) {
-        console.log("r:", r);
-        showResult("Failed");
-        throw new Error(`Failed to get signed upload URL: ${r}`);
-      }
-      return r.json();
-    })
-    .then(obj => {
-      if (signal.aborted) return;
-      console.log("obj:", obj);
-      // 2. Now use the presigned_post to upload to s3
-      const formData = new FormData();
-      for (const field in obj.presigned.fields) {
-        formData.append(field, obj.presigned.fields[field]);
-      }
-      formData.append('file', image); // must be last
-      console.log("formData:", formData);
-      const timeoutId = setTimeout(() => controller.abort(new DOMException('Upload timed out', 'TimeoutError')),
-        UPLOAD_TIMEOUT_SECONDS * 1000);
-      return fetch(obj.presigned.url, { method: 'POST', body: formData, signal })
-        .then(r => {
-          if (!r.ok) throw new Error(`Photo upload rejected: ${r.status}`);
-          return obj.job_id;
-        })
-        .finally(() => clearTimeout(timeoutId));
-    })
-    .then(jobId => {
-      if (signal.aborted || !jobId) return;
-      pollForResult(jobId);
-    })
-    .catch(err => {
-      const timedOut = signal.reason?.name === 'TimeoutError';
-      if (signal.aborted && !timedOut) return; // replaced or cancelled by the user, ignore
+async function post_image(image, controller = beginScan()) {
+  const { signal } = controller;
+  const timer = setTimeout(() => {
+    if (signal.aborted) return;
+    showResult("Failed", "The upload timed out. Try again.", false);
+    controller.abort();
+  }, UPLOAD_TIMEOUT_SECONDS * 1000);
+  try {
+    if (!image) throw new Error("Camera capture failed");
+    const response = await apiCall('api/upload-url', { signal });
+    if (signal.aborted) return;
+    if (response.status === 401) window.location.reload();
+    if (!response.ok) throw new Error("Failed to get signed upload URL");
+    const { presigned, job_id } = await response.json();
+    if (signal.aborted) return;
+    const form = new FormData();
+    for (const [field, value] of Object.entries(presigned.fields)) form.append(field, value);
+    form.append('file', image);
+    const uploaded = await fetch(presigned.url, { method: 'POST', body: form, signal });
+    if (!uploaded.ok) throw new Error("Photo upload rejected");
+    if (!signal.aborted) pollForResult(job_id);
+  } catch (err) {
+    if (!signal.aborted) {
       console.error("Upload error", err);
-      showResult("Failed", timedOut ? "The upload timed out. Try again." : "", false);
-    });
+      showResult("Failed", "", false);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 
@@ -230,6 +214,7 @@ function addTimestampToCanvas(ctx, w, h) {
 
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
+  const controller = beginScan();
   stopTimestampOverlay();
   // Draw video frame to canvas with timestamp
   const w = video.videoWidth;
@@ -258,7 +243,9 @@ async function captureAndScan() {
   btn.innerHTML = '<span>[live]</span>';
   btn.onclick = goLive;
 
-  canvas.toBlob(post_image, "image/jpeg", 0.95);
+  canvas.toBlob(image => {
+    if (!controller.signal.aborted) post_image(image, controller);
+  }, "image/jpeg", 0.95);
 }
 
 // Used when [live] button is clicked: cancel upload, resume video
@@ -299,21 +286,16 @@ async function manualSearch() {
   const text = document.getElementById('manual-plate').value;
   if(!text) return;
 
-  cancelScan();
-  showResult("Processing...", "Checking manual entry...", null);
-
-  const res = await apiCall('api/manual', {
-    method: 'POST',
-    body: JSON.stringify({
-      plate: text
-    })
-  });
-
-  if (res.ok) {
+  const { signal } = beginScan("Checking manual entry...");
+  try {
+    const res = await apiCall('api/manual', {
+      method: 'POST', signal, body: JSON.stringify({ plate: text })
+    });
+    if (!res.ok) throw new Error("Manual entry rejected");
     const { data } = await res.json();
-    showPlate(data);
-  } else {
-    showResult("Error", "Could not save manual entry", false);
+    if (!signal.aborted) showPlate(data);
+  } catch {
+    if (!signal.aborted) showResult("Error", "Could not save manual entry", false);
   }
 }
 

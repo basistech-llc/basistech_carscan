@@ -19,7 +19,13 @@ Keep optional workstation settings in the ignored `.env.local`.
 - `make login-device` starts a new device-code login for use in a browser of your choice.
 - `make logout` requires confirmation because AWS clears cached SSO sessions across profiles.
 
-Use `AWS_REGION=local make check` for local services without SSO.
+Use `AWS_REGION=local make check` for local tests without SSO. This starts
+DynamoDB Local (Java 17+) and MinIO (built with Go) in separate directories
+under `var/`. The Makefile pins `AWS_ENDPOINT_URL_DYNAMODB` and
+`AWS_ENDPOINT_URL_S3` to loopback ports 18431 and 18432. MinIO uses 18433
+for its console. The service helper uses `lsof` to verify each listener belongs
+to this checkout. Run `make stop_local_dynamodb stop_local_minio` to stop them.
+
 Both SAM deployment targets require `AWS_REGION=us-east-2`, check the Basis
 identity before building, and run checks before deployment. The supplied
 `samconfig.toml` sets `CertificateArn=""` for automatic certificate creation.
@@ -107,6 +113,11 @@ has an eight-minute timeout to accommodate the paced refresh. Camera polling
 still stops after 65 seconds.
 
 ## Uploads and the saved roster
+
+A camera or library upload has ten seconds for signing and transfer together.
+Starting another scan, submitting a manual lookup or returning to live video
+discards earlier results. A request already received by the server may still
+appear in history. Deletion follows changes to the image key during a rename.
 
 Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen.
 It sends no roster owner names. A conditional job write prevents duplicate

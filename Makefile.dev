@@ -22,12 +22,22 @@ ifeq ($(AWS_REGION),)
     $(warning AWS_REGION is not set. Defaulting to local MinIO/DynamoDB configuration.)
     export AWS_REGION                ?= local
 endif
+ifneq ($(filter pytest pytest-coverage pytest-selenium,$(MAKECMDGOALS)),)
+    override AWS_REGION := local
+    export AWS_REGION
+endif
 ifeq ($(AWS_REGION),local)
     unexport AWS_PROFILE
     export AWS_ACCESS_KEY_ID         := minioadmin
     export AWS_SECRET_ACCESS_KEY     := minioadmin
-    export AWS_ENDPOINT_URL_DYNAMODB := http://localhost:8000/
-    export AWS_ENDPOINT_URL_S3       := http://localhost:9000/
+    # Pin DynamoDB and S3 test endpoints to checkout-owned local servers.
+ifeq ($(MAKECMDGOALS),run-local-api)
+    AWS_ENDPOINT_URL_DYNAMODB ?= http://127.0.0.1:18431/
+else
+    override AWS_ENDPOINT_URL_DYNAMODB := http://127.0.0.1:18431/
+endif
+    override AWS_ENDPOINT_URL_S3       := http://127.0.0.1:18432/
+    export AWS_ENDPOINT_URL_DYNAMODB AWS_ENDPOINT_URL_S3
     export TEST_BUCKET               := test-bucket
 endif
 
@@ -57,7 +67,6 @@ all:
 	make run-local
 
 check:
-	$(MAKE) AWS_REGION=local ensure-local-services
 	$(MAKE) AWS_REGION=local lint
 	$(MAKE) AWS_REGION=local pytest
 	$(MAKE) AWS_REGION=local jscoverage
@@ -234,7 +243,7 @@ jstest-debug:
 # installation and start/stop:
 bin/dynamodb_local_latest.zip:
 	mkdir -p bin
-	test -f bin/dynamodb_local_latest.zip || curl $(DYNAMODB_LOCAL_DOWNLOAD_URL) -o bin/dynamodb_local_latest.zip
+	test -f bin/dynamodb_local_latest.zip || curl -fL --retry 3 $(DYNAMODB_LOCAL_DOWNLOAD_URL) -o bin/dynamodb_local_latest.zip
 	test -f bin/dynamodb_local_latest.zip || (echo could not download $(DYNAMODB_LOCAL_DOWNLOAD_URL); exit 1)
 	find bin -ls
 
@@ -245,7 +254,7 @@ bin/DynamoDBLocal.jar: bin/dynamodb_local_latest.zip
 start_local_dynamodb: bin/DynamoDBLocal.jar
 	bash bin/local_dynamodb_control.bash start
 
-stop_local_dynamodb:  bin/DynamoDBLocal.jar
+stop_local_dynamodb:
 	bash bin/local_dynamodb_control.bash stop
 .PHONY: start_local_dynamodb stop_local_dynamodb
 ################################################################
@@ -262,20 +271,25 @@ bin/minio:
 start_local_minio: bin/minio
 	bash bin/local_minio_control.bash start
 
-stop_local_minio:  bin/minio
+stop_local_minio:
 	bash bin/local_minio_control.bash stop
 .PHONY: start_local_minio stop_local_minio
 ###############################################################
 ## S3/DynamoDB controls
 
 .PHONY: ensure-local-services create-tables delete-tables list-tables
+ifeq ($(AWS_REGION),local)
+create-tables delete-tables list-tables: start_local_dynamodb
+make-local-bucket list-local-buckets: start_local_minio
+pytest pytest-coverage pytest-selenium: ensure-local-services
+endif
 ensure-local-services:
 	@echo AWS_REGION=$(AWS_REGION)
 	@echo Ensure DynamoDB Local is running and tables exist
 	@if [ "$(AWS_REGION)" = "local" ]; then \
 		echo "Ensuring local services are ready..."; \
-		make create-tables || true; \
-		make make-local-bucket; \
+		make create-tables && \
+		make make-local-bucket && \
 		echo "Local services ready."; \
 	fi
 

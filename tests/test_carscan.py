@@ -398,6 +398,23 @@ def test_scan_deleted_during_rename_leaves_no_photo():
     assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=f"uploads/{stamp}-")["KeyCount"]
 
 
+def test_delete_follows_rename_after_read():
+    """The delete handler read the old key just before the rename committed."""
+    bucket = os.environ["TEST_BUCKET"]
+    user = f"rename-{uuid.uuid4().hex}@basistech.com"
+    stamp = time.time_ns() // 1_000_000
+    key = f"uploads/{stamp}-{carscan.uploader_name(user)}.jpg"
+    etag = s3_client.put_object(Bucket=bucket, Key=key, Body=b"photo", Metadata={"user": user})["ETag"]
+    job = {"user_email": user, "sk": f"job#{key}"}
+    stale = {**job, "image_key": key, "source_etag": etag, "plate": "ABC123"}
+    table.put_item(Item=stale)
+    carscan.finish_upload(bucket, key, stale)
+    assert table.get_item(Key=job, ConsistentRead=True)["Item"]["image_key"] != key
+    carscan.delete_scan_item(bucket, stale)
+    assert "Item" not in table.get_item(Key=job, ConsistentRead=True)
+    assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=f"uploads/{stamp}-")["KeyCount"]
+
+
 def test_metering_failure_keeps_scanning(monkeypatch):
     """Use a table that really does not exist, so both metering calls fail."""
     from app import usage  # pylint: disable=import-outside-toplevel
