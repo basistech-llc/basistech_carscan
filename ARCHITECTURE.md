@@ -2,7 +2,7 @@
 
 ## Overview
 
-CarScan is a serverless license plate recognition (LPR) application built on AWS Lambda. It allows users to scan license plates using their mobile device camera, performs optical character recognition (OCR) using AWS Rekognition, and checks for a unique exact match in the saved DynamoDB roster.
+CarScan is a serverless license plate recognition (LPR) application built on AWS Lambda. It allows users to scan license plates using their mobile device camera, reads plates with Gemini 4 Hydrogen on Vertex AI, and checks for a unique exact match in the saved DynamoDB roster.
 
 ## System Architecture
 
@@ -29,7 +29,7 @@ Lambda Function (main.py)
 └─→ S3 Upload Trigger (EventBridge)
     ↓
     Async LPR Processing
-    ├─→ AWS Rekognition (text detection)
+    ├─→ Vertex AI (Gemini 4 Hydrogen)
     ├─→ DynamoDB (cached roster lookup)
     └─→ DynamoDB (save result)
 ```
@@ -61,6 +61,8 @@ Lambda Function (main.py)
     AWS and desktop usage are separate, as is scan history.
 
 #### 3. Authentication (OIDC with Google)
+- Require a verified email and matching Google Workspace hosted domain from
+  `src/app/constants.py`. The sole allowed domain is `basistech.com`.
 - **Method**: Google OIDC provider; session stored in `user_session` cookie after login
 - **Implementation**: `src/app/oidc.py` (discovery, auth URL, token exchange, ID token verification); `main.py` routes `/auth/login`, `/auth/callback` and `check_auth` middleware
 - **Config**: JSON in AWS Secrets Manager at `GOOGLE_SECRET_ARN` (client_id, client_secret, redirect_uri; optional oidc_discovery_endpoint, defaults to Google)
@@ -78,9 +80,9 @@ Lambda Function (main.py)
 - **Trigger**: S3 EventBridge notification on object creation
 - **Handler**: `handle_s3_event()` in `carscan.py`
 - **Steps**:
-  1. Retrieve S3 object metadata (user, state)
-  2. Call AWS Rekognition `detect_text()` API
-  3. Extract plate number from text detections
+  1. Check the upload metadata and claim the job conditionally in DynamoDB
+  2. Send the JPEG and optional plate hints to Gemini using AWS federation
+  3. Record timing, tokens and estimated cost. Validate the plate and state
   4. Match against the saved roster without changing the observed number
   5. Save the result under the original job ID. For a readable plate, copy the
      photo to `uploads/<unix-ms>-<plate>-<uploader>.jpg`, conditionally update
@@ -104,10 +106,12 @@ Lambda Function (main.py)
   - `timestamp`: Unix timestamp
   - `image_key`: S3 key or "manual"
 
-##### AWS Rekognition
-- **Service**: Text detection API
-- **Usage**: `detect_text()` on uploaded images
-- **Processing**: Selects the tallest alphanumeric line with confidence ≥ 90%. Text detection can mistake unrelated text for a plate.
+##### Google Vertex AI
+- Lambda and the desktop scanner share `src/app/gemini.py`. Lambda uses
+  `src/aws-google.wif` to impersonate the prediction service account with
+  temporary AWS credentials. Desktop users authenticate independently.
+- Scans can return a new plate, an unknown state, an unreadable image or
+  a processing failure. Only readable plates trigger an S3 rename.
 
 ##### Brivo roster refresh
 - **Module**: `src/app/brivo.py`

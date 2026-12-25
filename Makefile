@@ -54,9 +54,11 @@ endif
 brivo-check:
 	@set -f; poetry run python -m src.app.brivo --check $$ARGS
 
-store-and-write-plates:
-	aws sts get-caller-identity # make sure we are still active
-	poetry run python  -m src.app.carscan --store-plates --store-file all_plates.json
+# Both targets read AWSCURRENT with Basis SSO, then write local and AWS rosters.
+# The profile and region are explicit even under Makefile.dev's local defaults.
+.PHONY: brivo-refresh store-and-write-plates
+brivo-refresh store-and-write-plates: bin/DynamoDBLocal.jar
+	@poetry run python -u -m tools.brivo_refresh
 
 ################################################################
 

@@ -7,13 +7,17 @@ import uuid
 from pathlib import Path
 import os
 
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from threading import Thread
+from google import genai
+from google.oauth2.credentials import Credentials
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
 from app import carscan
 from app.carscan import s3_client, table
-from app.main import COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
+from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
 
 PLATES_FAKE = Path(__file__).parent.parent / "data" / "plates_fake.json"
@@ -155,7 +159,7 @@ def test_async_s3_handler(s3_event):
                             Limit=1 )
     items = response.get("Items", [])
     assert items[0]["image_key"] == key and items[0]["plate"] is None
-    assert items[0]["result"] == "Unreadable"
+    assert items[0]["result"] == "Scan failed"
     s3_client.delete_object(Bucket=bucket, Key=key)
     table.delete_item(Key={"user_email": email, "sk": f"job#{key}"})
 
@@ -195,7 +199,7 @@ def test_history_api_returns_user_scans(api_event):
     Uses local DynamoDB. Inserts test items then verifies history returns them
     with correct shape (plate, result, timestamp, image_key, status).
     """
-    user = "test@example.com"
+    user = "test@basistech.com"
     now = int(time.time())
     items_to_insert = [
         {
@@ -266,7 +270,7 @@ def test_history_api_returns_user_scans(api_event):
 
 def test_delete_scan_api(api_event):
     """DELETE /api/scan deletes DynamoDB entry and S3 object (if present)."""
-    user = "test@example.com"
+    user = "test@basistech.com"
     now = int(time.time())
     sk = "job#manual/delete-test"
     table.put_item(Item={
@@ -297,15 +301,22 @@ def test_delete_scan_api(api_event):
     assert resp.get("Item") is None
 
 
+def test_workspace_access(api_event):
+    claims = {"email": "person@basistech.com", "email_verified": True, "hd": "basistech.com"}
+    assert workspace_email(claims) == claims["email"]
+    for wrong in [{"hd": None}, {"hd": "example.org"}, {"email_verified": False},
+                  {"email": "person@sub.basistech.com"}, {"email": "a@evilbasistech.com"}]:
+        assert workspace_email({**claims, **wrong}) is None
+    signed = conftest_module.signed_user_session("user@example.org")
+    api_event["headers"] = {"Cookie": f"user_session={signed}"}
+    assert lambda_handler(api_event, {})["statusCode"] == 401
+
+
 def test_plate_without_roster_match():
-    detections = json.loads((PLATES_FAKE.parent / "ma_1pnr43.json").read_text())["TextDetections"]
-    candidate = carscan.plate_candidate(detections)
-    assert candidate.plate == "1PNR43"
     roster = [{"plate": "1PNR48", "name": "Neighbor"}]
-    assert carscan.roster_name(candidate.plate, roster) == "Not in roster"
+    assert carscan.roster_name("1PNR43", roster) == "Not in roster"
     roster.append({"plate": "1pnr 43", "name": "Exact"})
-    assert carscan.roster_name(candidate.plate, roster) == "Exact"
-    assert carscan.plate_candidate([]) is None
+    assert carscan.roster_name("1PNR43", roster) == "Exact"
 
 
 def test_renamed_upload(api_event):
@@ -314,15 +325,43 @@ def test_renamed_upload(api_event):
     stamp = time.time_ns() // 1_000_000
     key = f"uploads/{stamp}-test.jpg"
     dest = f"uploads/{stamp}-001ABC-test.jpg"
-    user = "test@example.com"
+    user = "test@basistech.com"
     job = {"user_email": user, "sk": f"job#{key}"}
     image = b"test image"
     etag = s3_client.put_object(Bucket=bucket, Key=key, Body=image, Metadata={"user": user})["ETag"]
-    candidate = carscan.Candidate(plate="001ABC", text="001 ABC", confidence=99.8, height=0.1)
+    event = {"bucket": {"name": bucket}, "object": {"key": key, "etag": etag}}
     try:
-        carscan.finish_upload(bucket, key, user, etag, candidate)
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                reading = json.dumps({"plate": "001ABC", "state": "MA", "readable": True})
+                self.wfile.write(json.dumps({"responseId": key, "candidates": [{
+                    "finishReason": "STOP", "content": {"role": "model", "parts": [{"text": reading}]}}],
+                    "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10}}).encode())
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with genai.Client(vertexai=True, project="offline", location="global",
+                                  credentials=Credentials("offline"),
+                                  http_options=genai.types.HttpOptions(timeout=3000,
+                                      base_url=f"http://127.0.0.1:{server.server_port}")) as client:
+                    carscan.handle_s3_event(event, client)
+            finally:
+                server.shutdown()
+        assert len(requests) == 1 and base64.b64encode(image) in requests[0]
+        assert user.encode() not in requests[0]
+        records = table.query(KeyConditionExpression=Key("user_email").eq("llm#gemini"), ConsistentRead=True)
+        usage, = [row for row in records["Items"] if row.get("response_id") == key]
+        assert usage["outcome"] == "ok" and usage["estimated_usd"] > 0
+        table.delete_item(Key={"user_email": usage["user_email"], "sk": usage["sk"]})
         item = table.get_item(Key=job, ConsistentRead=True)["Item"]
-        assert item["image_key"] == dest and item["plate"] == "001ABC"
+        assert item["image_key"] == dest and item["plate"] == "001ABC" and item["state"] == "MA"
         assert s3_client.get_object(Bucket=bucket, Key=dest)["Body"].read() == image
         assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=key)["KeyCount"]
         carscan.handle_s3_event({"bucket": {"name": bucket}, "object": {"key": key}})
@@ -334,7 +373,7 @@ def test_renamed_upload(api_event):
         s3_client.put_object(Bucket=bucket, Key=key, Body=image, Metadata={"user": user})
         item["image_key"] = key
         table.put_item(Item=item)
-        carscan.finish_upload(bucket, key, user, etag, None)
+        carscan.handle_s3_event({"bucket": {"name": bucket}, "object": {"key": key}})
         assert table.get_item(Key=job, ConsistentRead=True)["Item"]["image_key"] == dest
         assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=key)["KeyCount"]
         event = _http_event("GET", "/api/image-url", api_event["headers"])

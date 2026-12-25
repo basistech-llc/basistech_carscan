@@ -292,11 +292,12 @@ async function pollForResult(jobId) {
 
   showResult("Processing...", "Analyzing Image...", null);
   const poll = setInterval(async () => {
-    if (pollIntervalId === null) return; // cleared by goLive
+    if (pollIntervalId !== poll) return;
     try {
       const statusRes = await apiCall(`api/status?job_id=${encodeURIComponent(jobId)}`);
       const statusData = await statusRes.json();
 
+      if (pollIntervalId !== poll) return;
       if (statusData.status === 'complete') {
         clearInterval(poll);
         pollIntervalId = null;
@@ -309,14 +310,14 @@ async function pollForResult(jobId) {
   }, 1000);
   pollIntervalId = poll;
 
-  // Timeout after 10 seconds
+  // Allow 60 seconds for a scan plus event delivery time
   setTimeout(() => {
     if (pollIntervalId === poll) {
       clearInterval(poll);
       pollIntervalId = null;
       showResult("Failed", "Enter plate manually.", false);
     }
-  }, 10000);
+  }, 65000);
 }
 
 /**
@@ -327,7 +328,8 @@ function showPlate(data) {
   const readable = Boolean(data.plate && data.plate !== 'NOT_FOUND');
   const matched = readable && !['Unknown', 'Not found', 'Not in roster',
     'Roster unavailable', 'Multiple roster matches'].includes(title);
-  showResult(readable ? data.plate : title, readable ? title : '', matched);
+  const plate = data.state ? `${data.state} ${data.plate}` : data.plate;
+  showResult(readable ? plate : title, readable ? title : '', matched);
 }
 
 function showResult(title, subtitle, isSuccess) {

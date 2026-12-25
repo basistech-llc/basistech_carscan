@@ -13,6 +13,7 @@ import os
 import shlex
 import sys
 import tomllib
+import time
 from tempfile import NamedTemporaryFile
 
 import boto3
@@ -29,7 +30,9 @@ USERS = "/users"
 OFFSET = "offset"
 PAGE_SIZE = "pageSize"
 EXPAND = "expand"
+CUSTOM_FIELDS = "customFields"
 DATA = "data"
+COUNT = "count"
 _cli_key: ContextVar[str | None] = ContextVar("brivo_cli_key", default=None)
 
 # basistech configuration
@@ -109,6 +112,7 @@ class BrivoClient:
     def __init__(self, credentials: Credentials | None = None):
         self.credentials = credentials or Credentials.configured()
         self.token = self._login()
+        self.session = requests.Session()
 
     def _login(self):
         token = get_token(self.credentials)[ACCESS_TOKEN]
@@ -119,7 +123,7 @@ class BrivoClient:
     def get(self, endpoint, params):
         for attempt in range(3):
             headers = {AUTH_HEADER: f"bearer {self.token}", API_KEY_HEADER: self.credentials.API_KEY}
-            response = requests.get(f"{BASE_API}{endpoint}", headers=headers, params=params,
+            response = self.session.get(f"{BASE_API}{endpoint}", headers=headers, params=params,
                                     timeout=DEFAULT_TIMEOUT, allow_redirects=False)
             if response.status_code != 401 or attempt == 2:
                 response.raise_for_status()
@@ -129,14 +133,13 @@ class BrivoClient:
             self.token = self._login()
         raise RuntimeError("Brivo request failed")
 
-    def users(self, offset, size, expand=False):
+    def users(self, offset, size):
         params = {OFFSET: offset, PAGE_SIZE: size}
-        if expand:
-            params[EXPAND] = "customFields"
-        users = self.get(USERS, params).json()[DATA]
+        page = self.get(USERS, params).json()
+        users = page[DATA]
         if not isinstance(users, list):
             raise ValueError("Unexpected users response")
-        return users
+        return users, page.get(COUNT)
 
 
 def authenticated_request(method, endpoint, params=None):
@@ -153,25 +156,46 @@ def get_user_detail(user_id):
     r = authenticated_request('GET',f'/users/{user_id}',
                               params = {EXPAND: "customFields,emails,phoneNumbers,credentials"})
     val = r.json()
-    for fields in val.get('customFields',[]):
+    for fields in val.get(CUSTOM_FIELDS) or []:
         val[fields['fieldName']] = fields.get('value')
     return val
 
-def get_all_users(pageSize=100,expand=False):
-    """Read the paginated roster with one token, expanding custom fields in bulk."""
+def get_all_users(pageSize=100, expand=False, *, credentials=None, progress=None):
+    """Brivo accepts custom-field expansion on individual users only."""
     offset = 0
-    client = BrivoClient()
-    while True:
-        users = client.users(offset, pageSize, expand)
-        if not users:
-            return
-        for user in users:
-            if expand:
-                for field in user["customFields"]:
-                    if field["fieldName"] == PLATE_FIELD:
-                        user[PLATE_FIELD] = field.get("value")
-            yield user
-        offset += len(users)
+    total = None
+    client = BrivoClient(credentials)
+    if progress:
+        progress("Brivo OAuth accepted")
+    with client.session:
+        while True:
+            if progress:
+                progress(f"Requesting Brivo users at offset {offset} (up to {pageSize})")
+            users, count = client.users(offset, pageSize)
+            if total is None:
+                total = count
+            if total is not None and (total != count or offset + len(users) > total or (not users and offset < total)):
+                if progress:
+                    progress(f"Inconsistent Brivo page at offset {offset}, expected {total} users overall")
+                raise ValueError("Incomplete or changing Brivo roster")
+            if not users:
+                return
+            end = offset + len(users)
+            for index, user in enumerate(users, offset + 1):
+                if expand:
+                    if progress and (index == offset + 1 or index % 10 == 0 or index == end):
+                        target = total if total is not None else f"{end} downloaded"
+                        progress(f"Fetching custom fields for user {index} of {target}")
+                    # Avoid bursts of individual requests to the Brivo gateway.
+                    time.sleep(0.25)
+                    detail = client.get(f"{USERS}/{user['id']}", {EXPAND: CUSTOM_FIELDS}).json()
+                    for field in detail[CUSTOM_FIELDS] or []:
+                        if field["fieldName"] == PLATE_FIELD:
+                            user[PLATE_FIELD] = field.get("value")
+                yield user
+            offset = end
+            if offset == total:
+                return
 
 
 def resolve_custom_field_id_by_name_via_public_api(field_name):
@@ -235,12 +259,12 @@ def brivo_lookup(plate: str) -> str:
         return get_user_detail(u['id'])
     return None
 
-def dump_all_plates(verbose=False):
+def dump_all_plates(verbose=False, *, credentials=None, progress=None):
     """
     Returns an array of JSON objects with .id, .firstName, .lastName, .plate
     """
     ret = []
-    for u in get_all_users(expand=True):
+    for u in get_all_users(expand=True, credentials=credentials, progress=progress):
         if u.get(PLATE_FIELD):
             rec = {'id':u['id'],
                         'firstName':u['firstName'],

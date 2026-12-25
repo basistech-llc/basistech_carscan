@@ -14,6 +14,8 @@ Globals:
       Variables:
         LOG_LEVEL: !Ref LogLevel
         DEPLOYMENT_TIMESTAMP: !Ref DeploymentTimestamp
+        GOOGLE_APPLICATION_CREDENTIALS: /var/task/aws-google.wif
+        GOOGLE_CLOUD_PROJECT: visitor-log-468815
         GOOGLE_SECRET_ARN: !Ref GoogleClientSecretArn
         BRIVO_SECRET_ARN: !Ref BrivoApiKeyArn
         BUCKET_NAME: !Ref ImageBucketName
@@ -34,8 +36,7 @@ Parameters:
 
   CertificateArn:
     Type: String
-    Default: ""
-    Description: "(Optional) Existing ACM Certificate ARN. Leave blank to auto-create one for CustomDomainName."
+    Description: "Existing ACM Certificate ARN. Leave blank to auto-create one for CustomDomainName."
 
   LogLevel:
     Type: String
@@ -98,10 +99,10 @@ Resources:
       Runtime: python3.13
       CodeUri: src/
       Handler: app.main.lambda_handler
-      Timeout: 60
+      # Twice-daily Brivo refresh needs one paced detail request per user.
+      Timeout: 480
       MemorySize: 512
       Policies:
-        - AmazonRekognitionFullAccess
         - DynamoDBCrudPolicy:
             TableName: !Ref BrivoScanTable
         - Version: "2012-10-17"

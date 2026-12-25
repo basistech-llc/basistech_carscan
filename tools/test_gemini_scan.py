@@ -15,7 +15,7 @@ from google.oauth2.credentials import Credentials
 from PIL import Image
 import pytest
 
-from tools import gemini_scan as scanner
+from tools import brivo_refresh, gemini_scan as scanner
 
 
 @pytest.fixture
@@ -127,3 +127,26 @@ def test_report_link(tmp_path):
 def test_contradictory_output(payload):
     with pytest.raises(ValueError):
         scanner.Reading.model_validate_json(payload)
+
+
+
+def test_roster_refresh_order(tmp_path, desktop_table, capsys):
+    """A failed local export must leave the second database untouched."""
+    schema = json.loads(Path("etc/dynamodb_cala_garage_scans.json").read_text())
+    schema["TableName"] = "remote-test"
+    desktop_table.meta.client.create_table(**schema)
+    remote = type(desktop_table)("remote-test", client=desktop_table.meta.client)
+    remote.wait_until_exists()
+    rows = [{"plate": "PRIVATE", "firstName": "Nobody", "lastName": "Test", "id": 1}]
+    export = tmp_path / "all_plates.json"
+    with pytest.raises(FileNotFoundError):
+        brivo_refresh.publish(rows, desktop_table, remote, tmp_path / "missing" / "file")
+    key = brivo_refresh.KEY
+    assert desktop_table.get_item(Key=key)["Item"]["plates"] == rows
+    assert "Item" not in remote.get_item(Key=key)
+    brivo_refresh.publish(rows, desktop_table, remote, export)
+    assert json.loads(export.read_text()) == rows
+    assert desktop_table.get_item(Key=key)["Item"] == remote.get_item(Key=key)["Item"]
+    out = capsys.readouterr().out
+    assert out.index("Local roster verified") < out.index("Writing the same roster") < out.index("Remote roster verified")
+    assert "PRIVATE" not in out and "Nobody" not in out

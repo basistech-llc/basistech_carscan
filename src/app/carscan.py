@@ -13,6 +13,7 @@ sk - '#'
 
 """
 
+from contextlib import nullcontext
 import re
 import os
 import time
@@ -28,8 +29,6 @@ from botocore.exceptions import ClientError
 from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
-
-from pydantic import BaseModel
 
 from . import brivo, usage
 
@@ -192,7 +191,9 @@ def get_scan_status() -> Dict[str, Any]:
         logger.exception("unknown table %s",table)
 
     item = response.get("Item")
-    if not item:
+    if not item or item.get("processing"):
+        if item and time.time() - int(item["timestamp"]) > 60:
+            return {"status": "complete", "data": {"result": "Scan timed out"}}
         return {"status": "pending"}
 
     return {"status": "complete", "data": item}
@@ -229,7 +230,12 @@ def get_user_history() -> list:
     # Add display-friendly fields and status; keep raw for future OCR/top_matches
     for it in items:
         it["result_display"] = _format_result_display(it.get("result"))
-        it["plate_display"] = it.get("plate") or "—"
+        it["plate_display"] = " ".join(filter(None, (it.get("state"), it.get("plate")))) or "—"
+        if it.get("processing"):
+            it["status"] = "pending"
+            if time.time() - int(it["timestamp"]) > 60:
+                it.update(status="failed", result_display="Scan timed out")
+            continue
         it["status"] = "manual" if it.get("image_key") == "manual" else "complete"
     return items
 
@@ -354,61 +360,34 @@ def manual_entry() -> Dict[str, Any]:
 
     return {"status": "complete", "data": item}
 
-def rekognize(bucket=None, key=None,image_bytes=None) -> list:
-    """recognize an image that is provided or uploaded"""
-    if os.environ.get('AWS_REGION','')=='local':
-        return []
-    if bucket is not None:
-        image = {"S3Object" : {"Bucket":bucket, "Name":key}}
-    elif image_bytes is not None:
-        image = {"Bytes":image_bytes}
-    else:
-        raise RuntimeError("no image provided")
 
-    rekognition = boto3.client("rekognition")
-    rek_resp = rekognition.detect_text( Image=image )
-    logger.debug("%s",json.dumps(rek_resp,indent=4,default=str))
-    return rek_resp["TextDetections"]
-
-
-class Candidate(BaseModel):
-    plate: str
-    text: str
-    confidence: float
-    height: float
-
-
-def plate_candidate(detections: list) -> Candidate | None:
-    """Rank complete OCR lines independently of the roster, avoiding word fragments."""
-    candidates = []
-    for row in detections:
-        text = row["DetectedText"]
-        plate = plate_number(text)
-        if (row["Type"] != "LINE" or row["Confidence"] < 90
-                or not re.fullmatch("[A-Z0-9]{1,10}", plate)):
-            continue
-        candidates.append(Candidate(plate=plate, text=text, confidence=row["Confidence"],
-                                    height=row["Geometry"]["BoundingBox"]["Height"]))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda c: (c.height, c.confidence))
+def scan_upload(photo, item, client=None):
+    """Send just the JPEG and optional plate hints. Keep model errors distinct."""
+    from . import gemini  # pylint: disable=import-outside-toplevel
+    roster = get_all_plates()
+    hints, _ = gemini.normalize([gemini.Hint(plate=row["plate"]) for row in roster])
+    prompt = gemini.prompt_for(hints)
+    rates = usage.current_rates(table)
+    session = nullcontext(client) if client is not None else gemini.client_for(os.environ["GOOGLE_CLOUD_PROJECT"], 35000)
+    with session as model:
+        call = usage.Call(rates=rates)
+        try:
+            reading = gemini.recognize(model, photo, prompt, call)
+            call.outcome = "ok"
+        except Exception as exc:
+            call.outcome = type(exc).__name__
+            raise
+        finally:
+            call.save(table)
+    item.update(plate=reading.plate, state=reading.state, result="Unreadable")
+    if reading.plate:
+        item["result"] = roster_name(reading.plate, roster) if roster else "Roster unavailable"
 
 
-def finish_upload(bucket: str, key: str, user: str, etag: str, candidate: Candidate | None):
-    """Keep the upload job stable. Publish a new image key before removing the source."""
+def finish_upload(bucket, key, item):
+    """Resume interrupted renames without paying for a second inference."""
+    user, etag, plate = item["user_email"], item["source_etag"], item.get("plate")
     job = {"user_email": user, "sk": f"job#{key}"}
-    plate = candidate.plate if candidate else None
-    item = {**job, "image_key": key, "timestamp": int(time.time()), "plate": plate,
-            "result": lookup_result(plate) if plate else "Unreadable", "source_etag": etag}
-    if candidate:
-        item.update(ocr_text=candidate.text, ocr_pct=round(candidate.confidence))
-    try:
-        table.put_item(Item=item, ConditionExpression="attribute_not_exists(sk)")
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
-        item = table.get_item(Key=job, ConsistentRead=True).get("Item")
-        if not item or item.get("source_etag") != etag:
-            return
-        plate = item["plate"]
     if not plate:
         return
 
@@ -432,7 +411,7 @@ def finish_upload(bucket: str, key: str, user: str, etag: str, candidate: Candid
     s3_client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
 
 
-def handle_s3_event(detail: Dict[str, Any]) -> None:
+def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
     """Only process direct uploads. A rename generates its own S3 copy event."""
     bucket = detail["bucket"]["name"]
     key = detail["object"]["key"]
@@ -450,20 +429,37 @@ def handle_s3_event(detail: Dict[str, Any]) -> None:
     etag = head["ETag"]
     if detail["object"].get("etag", etag).strip('"') != etag.strip('"'):
         return
-    candidate = plate_candidate(rekognize(bucket=bucket, key=key))
-    finish_upload(bucket, key, user, etag, candidate)
+    job = {"user_email": user, "sk": f"job#{key}"}
+    item = {**job, "image_key": key, "timestamp": int(time.time()), "plate": None,
+            "source_etag": etag, "processing": True, "result": "Processing"}
+    try:
+        table.put_item(Item=item, ConditionExpression="attribute_not_exists(sk)")
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        previous = table.get_item(Key=job, ConsistentRead=True).get("Item")
+        if previous and previous.get("source_etag") == etag and not previous.get("processing"):
+            finish_upload(bucket, key, previous)
+        return
+    try:
+        if client is None and os.getenv("AWS_REGION") == "local":
+            raise RuntimeError("Cloud inference disabled locally")
+        photo = s3_client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read()
+        scan_upload(photo, item, client)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Scan failed (%s)", type(exc).__name__)
+        item["result"] = "Scan failed"
+    del item["processing"]
+    table.put_item(Item=item, ConditionExpression="processing = :busy AND source_etag = :etag",
+                   ExpressionAttributeValues={":busy": True, ":etag": etag})
+    finish_upload(bucket, key, item)
 
 
 def main():
     parser = argparse.ArgumentParser(description='License Plate CLI tester',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--rekognize", help="analyze a file with rekognition" , type=Path)
     parser.add_argument("--store-plates", help='store all the plates in the DynamoDB database', action='store_true')
     parser.add_argument("--store-file", help="When storing all plates, also write the JSON to this file",type=Path)
     parser.add_argument("--search", help="try to match a plate to the database")
     args = parser.parse_args()
-    if args.rekognize:
-        print(json.dumps(rekognize(image_bytes=args.rekognize.read_bytes()),indent=4,default=str))
     if args.store_plates:
         save_all_plates(verbose=True,store_file=args.store_file)
     if args.search:

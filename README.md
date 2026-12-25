@@ -1,5 +1,8 @@
 # CarScan
 
+See the [Brivo archive and entrance history plan](doc/brivo-history.md)
+for proposed DynamoDB indexes by time, user and license plate.
+
 ## Basis AWS access
 
 Use AWS CLI v2 with the `basistech` IAM Identity Center profile. If needed,
@@ -18,7 +21,17 @@ Keep optional workstation settings in the ignored `.env.local`.
 
 Use `AWS_REGION=local make check` for local services without SSO.
 Both SAM deployment targets require `AWS_REGION=us-east-2`, check the Basis
-identity before building, and run checks before deployment.
+identity before building, and run checks before deployment. The supplied
+`samconfig.toml` sets `CertificateArn=""` for automatic certificate creation.
+If deploying without that config, explicitly pass a blank value or an existing ARN.
+
+## Sign-in policy
+
+Only verified Google Workspace accounts with both a `basistech.com` email
+domain and a matching signed [hosted domain claim](https://developers.google.com/identity/openid-connect/openid-connect)
+can sign in. Subdomains are excluded. Edit `ALLOWED_DOMAINS` in
+`src/app/constants.py` and redeploy to change access. The first deployment of
+this restriction invalidates existing sessions. Users sign in again.
 
 ## Check Brivo access
 
@@ -67,9 +80,37 @@ The check reads at most one user without displaying details or refreshing
 the roster. A failed grant stops the check. If the users API returns 401,
 the client obtains a fresh token and retries up to twice.
 
+## Refresh both rosters
+
+Run **`make brivo-refresh`** from the repository root with Poetry, Python
+3.13, Java 17+ and an active Basis SSO session (`make login`). This command
+**writes to AWS**, even if Make defaults to local mode. It prints each stage
+and page count without printing credentials, names or plate numbers.
+
+1. Verify the `basistech` profile and read the current AWS Secrets Manager
+   version of `BrivoApiKeyArn` from the deployment in `us-east-2`. The local
+   credential file is ignored.
+2. Download pages of 100 users. Request `expand=customFields` on each
+   individual user, pausing 250 ms between requests. Expect several minutes
+   for a large directory. The CLI prints progress every ten users. An error,
+   a count mismatch or an empty roster stops the refresh before either write.
+3. Write and verify the roster in DynamoDB Local on port 18430, then replace
+   the private `all_plates.json` export.
+4. Write and verify the same roster in the Basis `cala-garage-scans` table.
+   Only the roster item changes. A local error stops this step. If the remote
+   step fails, the local update remains. Rerun to refresh both.
+
+The older `make store-and-write-plates` name runs the same command. The
+scheduled Lambda refresh continues to update only AWS. The shared function
+has an eight-minute timeout to accommodate the paced refresh. Camera polling
+still stops after 65 seconds.
+
 ## Uploads and the saved roster
 
-The web app uses Rekognition. The scanner and manual lookup read the saved
+Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen.
+It sends no roster owner names. A conditional job write prevents duplicate
+delivery from resubmitting the same upload. Failed scans and unreadable
+photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
 A failed or empty refresh leaves the saved roster intact. A unique exact match
 after normalizing case, spaces and hyphens identifies an owner. Unlisted
@@ -89,7 +130,7 @@ The authenticated **Usage** tab shows system-wide calls, failures, elapsed
 seconds and estimated USD. The default view covers today and 29 previous UTC
 dates. The monthly view covers the current month and five preceding months.
 Each attempted call counts once, including failed and unreadable responses.
-Dry runs, invalid files, Rekognition and roster refreshes do not count.
+Dry runs, invalid desktop files and roster refreshes do not count.
 Unknown charges are excluded and flagged. Historical runs without token
 metadata cannot be reconstructed from the HTML reports.
 
@@ -130,10 +171,10 @@ using new rates.
 
 ## Local Gemini plate scanner
 
-This experiment runs separately from the deployed Rekognition and Brivo workflow.
+The CLI shares the Lambda prompt and response validation in `src/app/gemini.py`.
 It requires Make and [uv](https://docs.astral.sh/uv/). The first run downloads
 Python 3.13 if needed, the Google Gen AI SDK, Pydantic, and Pillow with HEIF
-support into uv's cache. No Poetry or Lambda dependency changes are required.
+support into uv's cache. The desktop scanner uses its own environment.
 From the repository root, preview the inputs without sending anything to Google.
 
 ```sh
@@ -219,18 +260,20 @@ A failed file makes the command exit nonzero after processing the batch.
 For HTTP 403 check project access, API enablement and billing. For 404 check
 model availability on the global endpoint. Protect the output like the roster.
 
-### Future AWS Lambda access
+### AWS Lambda access
 
 Use [Workload Identity Federation for AWS](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds)
-with a dedicated pool and service account. These are proposed administrator
-steps. They grant inference access and are independent of the local CLI.
+with a dedicated pool and service account. The following one-time setup is
+already configured in `visitor-log-468815`. Do not repeat it on each deployment.
+If CloudFormation replaces the execution role, update both the provider
+condition and the service account binding, removing access for the old role.
 Verify the function's actual execution role name and AWS account first.
 Use the role name alone, excluding its IAM path and STS session suffix.
 
 ```sh
 AWS_ACCOUNT=101576635312
-ROLE_NAME=REPLACE_WITH_DEDICATED_LAMBDA_ROLE_NAME
-PROJECT=$GOOGLE_CLOUD_PROJECT
+ROLE_NAME=carscan-MyWebFunctionRole-KfBSWh8IV4l7
+PROJECT=visitor-log-468815
 NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
 SA="carscan-inference@$PROJECT.iam.gserviceaccount.com"
 gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com aiplatform.googleapis.com --project="$PROJECT"
@@ -248,14 +291,13 @@ gcloud iam roles create carscanPredict --project="$PROJECT" \
   --title="CarScan inference" --permissions=aiplatform.endpoints.predict --stage=GA
 gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$SA" \
   --role="projects/$PROJECT/roles/carscanPredict"
-mkdir -p var
 gcloud iam workload-identity-pools create-cred-config \
   "projects/$NUMBER/locations/global/workloadIdentityPools/carscan-aws/providers/lambda" \
-  --aws --service-account="$SA" --output-file=var/aws-google.json
+  --aws --service-account="$SA" --output-file=src/aws-google.wif
 ```
 
-Package that trusted external-account configuration with the future Lambda
-integration. Set `GOOGLE_APPLICATION_CREDENTIALS` to its absolute runtime path
+SAM packages the nonsecret external-account configuration. The template
+sets `GOOGLE_APPLICATION_CREDENTIALS` to `/var/task/aws-google.wif`
 and `GOOGLE_CLOUD_PROJECT` to the target project ID. ADC uses Lambda's temporary
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and
 `AWS_REGION` to establish the role identity. Never copy static keys into the

@@ -45,7 +45,17 @@ def local_brivo(tmp_path, monkeypatch):
 
         def do_GET(self):
             calls.append((self.path, self.headers, None))
-            if calls[-2][2]["username"] == ["denied"]:
+            if self.path == "/v1/api/users/1?expand=customFields":
+                fields = [{"fieldName": brivo.PLATE_FIELD, "value": "PRIVATE"}]
+                self.reply(200, {"id": 1, "customFields": fields})
+            elif "expand=" in self.path:
+                self.reply(400, {"error": "invalid expansion"})
+            elif "pageSize=2" in self.path:
+                self.reply(200, {"count": 3, "data": [{"id": 1}, {"id": 2}] if "offset=0" in self.path else []})
+            elif "pageSize=100" in self.path:
+                rows = [{"id": 1, "firstName": "A", "lastName": "B"}]
+                self.reply(200, {"data": rows if "offset=0" in self.path else []})
+            elif calls[-2][2]["username"] == ["denied"]:
                 self.reply(403, {"error": "forbidden"})
             elif self.headers["Authorization"] == "bearer token-1":
                 self.reply(401, {"error": "invalid_token"})
@@ -146,3 +156,19 @@ def test_default_no_and_failed_check_never_write(local_brivo, monkeypatch):
     assert len(prompts) == 2
     assert local_brivo[-1][0].startswith("/v1/api/users")
     assert brivo.SECRET_PATH.read_bytes() == original
+
+def test_refresh_progress(local_brivo):
+    messages = []
+    rows = brivo.dump_all_plates(progress=messages.append)
+    assert rows[0]["plate"] == "PRIVATE"
+    assert [call[0] for call in local_brivo] == [
+        "/oauth/token", "/v1/api/users?offset=0&pageSize=100",
+        "/v1/api/users/1?expand=customFields", "/v1/api/users?offset=1&pageSize=100"]
+    assert all(headers["Authorization"] == "bearer token-1" for _, headers, _ in local_brivo[1:])
+    assert "OAuth accepted" in messages[0] and "offset 1" in messages[-1]
+    assert "PRIVATE" not in str(messages)
+
+def test_incomplete_page_stops_refresh(local_brivo):
+    with pytest.raises(ValueError, match="Incomplete"):
+        list(brivo.get_all_users(pageSize=2))
+    assert local_brivo[-1][0].endswith("offset=2&pageSize=2")
