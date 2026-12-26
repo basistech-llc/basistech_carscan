@@ -1,9 +1,10 @@
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const UPLOAD_TIMEOUT_SECONDS = 10;
+const MAX_PHOTO_SIDE = 4096; // Stays within the iOS Safari canvas limit
 
 // Abort/cancel support: when [live] is clicked, we stop upload and polling
-let uploadAbortController = null;
+let scanController = null;
 let pollIntervalId = null;
 
 // Timestamp overlay on live preview
@@ -73,53 +74,129 @@ function showTab(tabName) {
   document.getElementById(`${tabName}-tab`).classList.add('active');
   const activeBtn = document.querySelector(`.tabs button[onclick="showTab('${tabName}')"]`);
   if (activeBtn) activeBtn.classList.add('active');
+  if (tabName === 'usage') loadUsage();
   if (tabName === 'history') loadHistory();
   if (tabName === 'all') renderAllPlatesTable();
 }
 
-async function post_image(image) {
-  showResult("Processing...", "", null);
+let usageRequest = 0;
 
-  // Abort any previous upload
-  if (uploadAbortController) uploadAbortController.abort();
-  uploadAbortController = new AbortController();
-  const signal = uploadAbortController.signal;
+function usageCost(row) {
+  if (row.calls && row.unpriced === row.calls) return 'Unknown';
+  const cost = Number(row.estimated_usd);
+  return cost > 0 && cost < 0.0001 ? '<$0.0001' : '$' + cost.toFixed(4);
+}
 
-  // 1. Get Presigned URL
-  fetch('api/upload-url', { method: "GET", signal })
-    .then(r => {
-      if (r.status === 401) window.location.reload(); // Auth check
-      if (!r.ok) {
-        console.log("r:", r);
-        showResult("Failed");
-        throw new Error(`Failed to get signed upload URL: ${r}`);
-      }
-      return r.json();
-    })
-    .then(obj => {
-      if (signal.aborted) return;
-      console.log("obj:", obj);
-      // 2. Now use the presigned_post to upload to s3
-      const formData = new FormData();
-      for (const field in obj.presigned.fields) {
-        formData.append(field, obj.presigned.fields[field]);
-      }
-      formData.append('file', image); // must be last
-      console.log("formData:", formData);
-      const timeoutId = setTimeout(() => uploadAbortController?.abort(), UPLOAD_TIMEOUT_SECONDS * 1000);
-      return fetch(obj.presigned.url, { method: 'POST', body: formData, signal })
-        .then(() => { clearTimeout(timeoutId); return obj.job_id; })
-        .catch(e => { clearTimeout(timeoutId); throw e; });
-    })
-    .then(jobId => {
-      if (signal.aborted || !jobId) return;
-      pollForResult(jobId);
-    })
-    .catch(err => {
-      if (err?.name === 'AbortError') return; // user went live, ignore
+function renderUsage(data, monthly) {
+  const totals = data.totals;
+  const set = (id, value) => { document.getElementById('usage-' + id).textContent = value; };
+  set('count', totals.calls.toLocaleString());
+  set('cost', usageCost(totals));
+  set('unit', monthly ? 'Month' : 'Day');
+  set('status', data.start + ' – ' + data.end + ' · UTC · All users');
+  set('note', (totals.calls ? totals.failed + ' failed · ' + totals.unpriced + ' unpriced' :
+    'No recorded calls') + ' · ' + (totals.elapsed_ms / 1000).toFixed(2) + ' seconds total. ' +
+    (totals.unpriced ? 'Totals exclude unknown costs. ' : '') +
+    (data.rates.source === 'catalog' ? 'Catalog updated ' : 'Fallback rates dated ') + data.rates.as_of + '.');
+  const body = document.getElementById('usage-rows');
+  body.replaceChildren();
+  for (const [period, row] of Object.entries(data.periods).reverse()) {
+    const tr = body.insertRow();
+    for (const text of [period, row.calls, (row.elapsed_ms / 1000).toFixed(2), usageCost(row)]) {
+      tr.insertCell().textContent = text;
+    }
+  }
+}
+
+async function loadUsage() {
+  const id = ++usageRequest;
+  const period = document.getElementById('usage-period').value;
+  const status = document.getElementById('usage-status');
+  const panel = document.getElementById('usage-data');
+  panel.hidden = true;
+  status.textContent = 'Loading usage…';
+  try {
+    const response = await apiCall('api/usage?period=' + period);
+    if (!response.ok) throw new Error('Usage unavailable');
+    const data = await response.json();
+    if (id !== usageRequest) return;
+    renderUsage(data, period === '6m');
+    panel.hidden = false;
+  } catch {
+    if (id === usageRequest) status.textContent = 'Usage unavailable. Select Usage to retry.';
+  }
+}
+
+document.getElementById('usage-period')?.addEventListener('change', loadUsage);
+
+/** Stop the current upload and polling so an older scan cannot replace a newer result. */
+function cancelScan() {
+  scanController?.abort();
+  scanController = null;
+  if (pollIntervalId) clearInterval(pollIntervalId);
+  pollIntervalId = null;
+}
+
+/** Re-encode a library photo as an upright JPEG without its metadata (such as location). */
+async function toJpeg(file) {
+  const photo = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(photo.width, photo.height));
+  const target = document.createElement('canvas');
+  target.width = Math.round(photo.width * scale);
+  target.height = Math.round(photo.height * scale);
+  target.getContext('2d').drawImage(photo, 0, 0, target.width, target.height);
+  photo.close();
+  const jpeg = await new Promise(resolve => target.toBlob(resolve, 'image/jpeg', 0.95));
+  if (!jpeg) throw new Error('Photo could not be converted');
+  return jpeg;
+}
+
+async function uploadFromLibrary(file) {
+  const controller = beginScan();
+  try {
+    const jpeg = await toJpeg(file);
+    if (!controller.signal.aborted) await post_image(jpeg, controller);
+  } catch {
+    if (!controller.signal.aborted) showResult("Failed", "This photo could not be read. Try a JPEG or PNG.", false);
+  }
+}
+
+function beginScan(details = "") {
+  cancelScan();
+  scanController = new AbortController();
+  showResult("Processing...", details, null);
+  return scanController;
+}
+
+async function post_image(image, controller = beginScan()) {
+  const { signal } = controller;
+  const timer = setTimeout(() => {
+    if (signal.aborted) return;
+    showResult("Failed", "The upload timed out. Try again.", false);
+    controller.abort();
+  }, UPLOAD_TIMEOUT_SECONDS * 1000);
+  try {
+    if (!image) throw new Error("Camera capture failed");
+    const response = await apiCall('api/upload-url', { signal });
+    if (signal.aborted) return;
+    if (response.status === 401) window.location.reload();
+    if (!response.ok) throw new Error("Failed to get signed upload URL");
+    const { presigned, job_id } = await response.json();
+    if (signal.aborted) return;
+    const form = new FormData();
+    for (const [field, value] of Object.entries(presigned.fields)) form.append(field, value);
+    form.append('file', image);
+    const uploaded = await fetch(presigned.url, { method: 'POST', body: form, signal });
+    if (!uploaded.ok) throw new Error("Photo upload rejected");
+    if (!signal.aborted) pollForResult(job_id);
+  } catch (err) {
+    if (!signal.aborted) {
       console.error("Upload error", err);
       showResult("Failed", "", false);
-    });
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 
@@ -137,6 +214,7 @@ function addTimestampToCanvas(ctx, w, h) {
 
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
+  const controller = beginScan();
   stopTimestampOverlay();
   // Draw video frame to canvas with timestamp
   const w = video.videoWidth;
@@ -165,20 +243,14 @@ async function captureAndScan() {
   btn.innerHTML = '<span>[live]</span>';
   btn.onclick = goLive;
 
-  canvas.toBlob(post_image, "image/jpeg", 0.95);
+  canvas.toBlob(image => {
+    if (!controller.signal.aborted) post_image(image, controller);
+  }, "image/jpeg", 0.95);
 }
 
 // Used when [live] button is clicked: cancel upload, resume video
 function goLive() {
-  // Abort in-progress upload and stop polling
-  if (uploadAbortController) {
-    uploadAbortController.abort();
-    uploadAbortController = null;
-  }
-  if (pollIntervalId) {
-    clearInterval(pollIntervalId);
-    pollIntervalId = null;
-  }
+  cancelScan();
 
   // Switch back to video view
   canvas.style.display = 'none';
@@ -203,7 +275,7 @@ function goLive() {
   input.addEventListener('change', function () {
     const file = input.files && input.files[0];
     if (file && file.type.startsWith('image/')) {
-      post_image(file);
+      uploadFromLibrary(file);
     }
     input.value = '';
   });
@@ -214,32 +286,16 @@ async function manualSearch() {
   const text = document.getElementById('manual-plate').value;
   if(!text) return;
 
-  showResult("Processing...", "Checking manual entry...", null);
-
-  const res = await apiCall('api/manual', {
-    method: 'POST',
-    body: JSON.stringify({
-      plate: text
-    })
-  });
-
-  if (res.ok) {
+  const { signal } = beginScan("Checking manual entry...");
+  try {
+    const res = await apiCall('api/manual', {
+      method: 'POST', signal, body: JSON.stringify({ plate: text })
+    });
+    if (!res.ok) throw new Error("Manual entry rejected");
     const { data } = await res.json();
-    console.log("data=",data);
-    var found = false;
-    var show  = "";
-    var show2 = "not found";
-    if (data.result){
-      found = true;
-      show = data.result.firstName + " " + data.result.lastName;
-      if (data.result.phoneNumbers && data.result.phoneNumbers[0]) {
-        show2 += " " + data.result.phoneNumbers[0].number + " ";
-      }
-      show2 += data.result["Auto Registration - Plate Number"];
-    }
-    showResult(show, show2, found);
-  } else {
-    showResult("Error", "Could not save manual entry", false);
+    if (!signal.aborted) showPlate(data);
+  } catch {
+    if (!signal.aborted) showResult("Error", "Could not save manual entry", false);
   }
 }
 
@@ -253,22 +309,17 @@ async function pollForResult(jobId) {
 
   showResult("Processing...", "Analyzing Image...", null);
   const poll = setInterval(async () => {
-    if (pollIntervalId === null) return; // cleared by goLive
+    if (pollIntervalId !== poll) return;
     try {
       const statusRes = await apiCall(`api/status?job_id=${encodeURIComponent(jobId)}`);
       const statusData = await statusRes.json();
 
+      if (pollIntervalId !== poll) return;
       if (statusData.status === 'complete') {
         clearInterval(poll);
         pollIntervalId = null;
         const data = statusData.data;
-        const found = data.result !== "Unknown" && data.plate !== "NOT_FOUND";
-        const title = formatResultDisplay(data.result);
-        let subtitle = data.plate || '—';
-        if (data.match_pct != null) {
-          subtitle += ` | Match: ${data.match_pct}%`;
-        }
-        showResult(title, subtitle, found);
+        showPlate(data);
       }
     } catch (e) {
       console.error("Polling error", e);
@@ -276,19 +327,28 @@ async function pollForResult(jobId) {
   }, 1000);
   pollIntervalId = poll;
 
-  // Timeout after 10 seconds
+  // Allow 60 seconds for a scan plus event delivery time
   setTimeout(() => {
     if (pollIntervalId === poll) {
       clearInterval(poll);
       pollIntervalId = null;
       showResult("Failed", "Enter plate manually.", false);
     }
-  }, 10000);
+  }, 65000);
 }
 
 /**
  * UI Display Helper
  */
+function showPlate(data) {
+  const title = formatResultDisplay(data.result);
+  const readable = Boolean(data.plate && data.plate !== 'NOT_FOUND');
+  const matched = readable && !['Unknown', 'Not found', 'Not in roster',
+    'Roster unavailable', 'Multiple roster matches'].includes(title);
+  const plate = data.state ? `${data.state} ${data.plate}` : data.plate;
+  showResult(readable ? plate : title, readable ? title : '', matched);
+}
+
 function showResult(title, subtitle, isSuccess) {
   console.log(`showResult(${title},${subtitle},${isSuccess});`);
   const box = document.getElementById('result-display');
@@ -329,7 +389,7 @@ async function showImageModal(imageKey) {
   if (!modal || !img) return;
   img.src = url;
   if (deleteBtn) {
-    deleteBtn.onclick = (e) => { e.stopPropagation(); deleteScanAndClose(sk); };
+    deleteBtn.onclick = (e) => { e.stopPropagation(); deleteScan(sk, true); };
   }
   modal.classList.remove('hidden');
 }
@@ -342,21 +402,17 @@ function closeImageModal() {
   if (img) img.removeAttribute('src');
 }
 
-async function deleteScanAndClose(sk) {
-  const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
-  if (res.ok) {
-    closeImageModal();
-    loadHistory(historyShowAll);
+/** Delete from the history list or its photo preview. Keep failures visible for retry. */
+async function deleteScan(sk, fromModal = false) {
+  try {
+    const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Delete failed');
+  } catch {
+    alert('Could not delete the scan. Refresh history and try again.');
+    return;
   }
-}
-
-/** Delete scan from list. Called from onclick in history item. */
-// eslint-disable-next-line no-unused-vars
-async function deleteScan(sk) {
-  const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
-  if (res.ok) {
-    loadHistory(historyShowAll);
-  }
+  if (fromModal) closeImageModal();
+  loadHistory(historyShowAll);
 }
 
 function showSaveNotImplemented() {
@@ -403,7 +459,7 @@ async function loadHistory(showAll = false) {
                     ${hasTopMatches ? `<div class="h-matches">Top: ${item.top_matches.slice(0, 3).map(m => escapeHtml(m.plate || m)).join(', ')}</div>` : ''}
                     <div class="h-sub">
                         ${new Date((item.timestamp || 0) * 1000).toLocaleString()}
-                        ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(item.image_key)}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
+                        ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(sk.slice(4))}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
                     </div>
                 </div>
                 <button type="button" class="history-item-delete" onclick="event.stopPropagation(); deleteScan(this.closest('.history-item-swipe').dataset.sk)">

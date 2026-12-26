@@ -22,7 +22,7 @@ from itsdangerous import URLSafeTimedSerializer
 import pytest
 
 # Must match app.main.COOKIE_SALT and app.oidc.OIDC_STATE_SALT (test_conftest_salts_match_app enforces).
-COOKIE_SALT = "user_session"
+COOKIE_SALT = "user_session_workspace_v1"
 OIDC_STATE_SALT = "oidc-state-v1"
 
 # -----------------------------------------------------------------------------
@@ -283,7 +283,8 @@ def _make_fake_idp_app(hmac_secret: str, base_url: str):
             "exp": now + 3600,
             "iat": now,
             "nonce": nonce,
-            "email": "alice@example.edu",
+            "email": "alice@basistech.com",
+            "hd": "basistech.com",
             "email_verified": True,
             "name": "Alice Example",
         }
@@ -337,9 +338,9 @@ def set_test_env_vars(monkeypatch):
     monkeypatch.setenv("BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     if "AWS_ENDPOINT_URL_DYNAMODB" not in os.environ:
-        monkeypatch.setenv("AWS_ENDPOINT_URL_DYNAMODB", "http://localhost:8000/")
+        monkeypatch.setenv("AWS_ENDPOINT_URL_DYNAMODB", "http://127.0.0.1:18431/")
     if "AWS_ENDPOINT_URL_S3" not in os.environ:
-        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:9000/")
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:18432/")
     if "AWS_ACCESS_KEY_ID" not in os.environ:
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "minioadmin")
     if "AWS_SECRET_ACCESS_KEY" not in os.environ:
@@ -356,7 +357,7 @@ with patch("app.oidc.get_oidc_config_hash", return_value=_TEST_COOKIE_SECRET):
     import app.main as _app_main  # noqa: E402, F401
 
 
-def _signed_user_session(email: str) -> str:
+def signed_user_session(email: str) -> str:
     """Return a signed user_session cookie value (same secret/salt as main)."""
     signer = URLSafeTimedSerializer(secret_key=_TEST_COOKIE_SECRET, salt=COOKIE_SALT)
     return signer.dumps(email)
@@ -365,7 +366,7 @@ def _signed_user_session(email: str) -> str:
 @pytest.fixture
 def api_event():
     """Generate a skeleton API Gateway HTTP API v2 event with valid signed session cookie."""
-    signed = _signed_user_session("test@example.com")
+    signed = signed_user_session("test@basistech.com")
     return {
         "version": "2.0",
         "routeKey": "GET /api/history",

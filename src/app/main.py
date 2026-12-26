@@ -17,6 +17,8 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from .carscan import router as carscan_router, handle_s3_event
 from . import oidc as oidc_module
+from .carscan import refresh_carscan
+from .constants import ALLOWED_DOMAINS
 
 __version__ = '0.9.1'
 
@@ -30,7 +32,7 @@ jinja_env = Environment(loader=FileSystemLoader(template_dir))
 
 # Session cookie signer uses OIDC config hash (from Secrets Manager) so we don't need a separate secret.
 # Changing COOKIE_SALT invalidates all existing session cookies (one-time logout everyone).
-COOKIE_SALT = "user_session"
+COOKIE_SALT = "user_session_workspace_v1"
 COOKIE_MAX_AGE = 7 * 24 * 3600  # 7 days
 _cookie_signer = URLSafeTimedSerializer(
     secret_key=oidc_module.get_oidc_config_hash(),
@@ -63,6 +65,23 @@ def _parse_user_session_cookie_value(app_instance: APIGatewayHttpResolver) -> st
         return None
 
 
+def allowed_email(email):
+    if not isinstance(email, str) or email.count("@") != 1:
+        return False
+    name, domain = email.split("@")
+    return bool(name) and domain.lower() in ALLOWED_DOMAINS
+
+
+def workspace_email(claims):
+    """Require Google's signed Workspace claim as well as the verified address."""
+    email = claims.get("email")
+    if claims.get("email_verified") is not True or not allowed_email(email):
+        return None
+    if claims.get("hd") != email.split("@")[1].lower():
+        return None
+    return email
+
+
 def _get_email_from_cookie(app_instance: APIGatewayHttpResolver) -> str | None:
     """Verify and deserialize user_session cookie; return email only if valid and non-empty.
     Cookie value must be signed with itsdangerous. Empty or invalid cookie => not signed in.
@@ -75,7 +94,7 @@ def _get_email_from_cookie(app_instance: APIGatewayHttpResolver) -> str | None:
     except (BadSignature, SignatureExpired, Exception):  # pylint: disable=broad-except
         logger.debug("user_session cookie invalid or expired")
         return None
-    if not email or not isinstance(email, str) or "@" not in email:
+    if not allowed_email(email):
         return None
     return email.strip()
 
@@ -145,9 +164,10 @@ def auth_callback() -> Response:
             openid_config=config,
             callback_params=callback_params,
         )
-        email = (result.get("claims") or {}).get("email")
+        email = workspace_email(result["claims"])
         if not email:
-            return Response(status_code=400, body="Missing email in IdP response")
+            return Response(status_code=403, content_type="text/plain",
+                            body="Sign in with an authorized BasisTech Google Workspace account.")
         # Signed cookie so it cannot be tampered with; value must be present for "signed in"
         signed_value = _cookie_signer.dumps(email)
         session_cookie = Cookie(
@@ -306,6 +326,8 @@ def catch_all_templates(proxy):
     a matching .html file in the templates folder.
     """
     logger.info("catch_all_templates(%s)", proxy)
+    if not _get_email_from_cookie(app):
+        return Response(status_code=401, body="Sign in required")
     return render_dynamic_template(proxy)
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
@@ -317,8 +339,6 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
     - EventBridge heartbeats for keep-warm.
     - HTTP API calls via Powertools resolver.
     """
-    # Debug: log every invocation with event summary (and full event at DEBUG level)
-    logger.debug("lambda_handler event: %s", json.dumps(event, default=str))
     _method = event.get("requestContext", {}).get("http", {}).get("method") or event.get("httpMethod")
     _path = event.get("requestContext", {}).get("http", {}).get("path") or event.get("rawPath") or event.get("path", "")
     print(f"[DEBUG] lambda_handler: source={event.get('source')} method={_method} path={_path} pathParams={event.get('pathParameters')}")
@@ -333,6 +353,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
         return handle_s3_event(detail)
 
     if event.get("source") == "aws.events":
+        if event.get("task") == "refresh-carscan":
+            return refresh_carscan()
         return {"warmed": True}
 
     return app.resolve(event, context)

@@ -2,12 +2,13 @@ import urllib.parse
 import requests
 
 from app import oidc
+from app.main import workspace_email
 
 
-def test_end_to_end_oidc_stateless(mock_oidc_idp):
+def test_end_to_end_oidc_stateless(fake_idp_server):
     """End-to-end OIDC flow: build auth URL, simulate IdP redirect, exchange code and verify claims."""
     cfg = oidc.load_openid_config(
-        mock_oidc_idp["discovery"],
+        fake_idp_server["discovery"],
         client_id="client-123",
         redirect_uri="https://app.example.org/auth/callback",
     )
@@ -32,5 +33,5 @@ def test_end_to_end_oidc_stateless(mock_oidc_idp):
         callback_params={"code": qs["code"], "state": qs["state"]},
     )
     claims = result["claims"]
-    assert claims["email"] == "alice@example.edu"
+    assert workspace_email(claims) == "alice@basistech.com"
     assert claims["name"] == "Alice Example"

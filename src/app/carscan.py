@@ -13,22 +13,25 @@ sk - '#'
 
 """
 
+from contextlib import nullcontext
 import re
 import os
 import time
 from typing import Any, Dict
+from datetime import datetime, timezone
 import json
 import argparse
 from pathlib import Path
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
-from . import brivo
-from . import fuzzy_match
+from . import brivo, usage
+from .plates import parse_plates, plate_number
 
 logger = Logger(child=True)
 router = Router()                  # pylint: disable=not-callable
@@ -37,6 +40,9 @@ s3_client = boto3.client("s3")
 dynamodb  = boto3.resource("dynamodb", region_name=os.getenv('AWS_REGION'))
 table     = dynamodb.Table(os.getenv("TABLE_NAME","cala-garage-scans"))
 
+# A scan still processing after this long is reported as timed out and may be retried.
+SCAN_TIMEOUT_SECONDS = 60
+
 ################################################################
 # Datbase Routines
 
@@ -44,6 +50,8 @@ def save_all_plates(verbose=False,store_file:Path|None = None):
     """save all the brivo plates
     """
     plates = brivo.dump_all_plates(verbose=verbose)
+    if not canonicalize_brivo_plates(plates):
+        raise RuntimeError("Empty Brivo refresh; keeping previous roster")
     if store_file is not None:
         store_file.write_text(json.dumps(plates,indent=4,default=str))
     table.put_item(Item={'user_email':'plates',
@@ -52,43 +60,78 @@ def save_all_plates(verbose=False,store_file:Path|None = None):
                          'timestamp':int(time.time())})
 
 
-RE_PARENS = re.compile(r"\(.*\)")
 def canonicalize_brivo_plates(obj_array):
-    """Given the database of brivo plates, transform into an array of objects with 'plate' and 'name'"""
+    """Keep one row per plate and owner without exposing IDs to the browser."""
     out = []
-    for obj in obj_array:
-        work = RE_PARENS.sub("", obj.get('plate', '') or '')
-        work = work.replace(" ", "")
-        if not work:
-            continue
-        if "," in work:
-            plates = work.split(",")
-        elif "&" in work:
-            plates = work.split("&")
-        elif "-" in work:
-            # the "-" might be in a single plate or it might separate two plates.
-            # If everything separated is larger than 4 characters, it is separating two plates
-            candidates = work.split("-")
-            if all( (len(candidate) > 4 for candidate in candidates ) ):
-                plates = candidates
-            else:
-                plates = [work.replace("-","")]
-        else:
-            plates = [work]
-        for plate in plates:
-            p = plate.strip()
-            if not p:
-                continue
-            out.append({'plate': p, 'name': obj['firstName'] + ' ' + obj['lastName']})
-    out.sort(key=lambda a:a['plate'])
-    return out
+    seen = set()
+    for index, obj in enumerate(obj_array):
+        numbers, _ = parse_plates(obj.get("plate") or "")
+        owner = obj.get("id")
+        for number in numbers:
+            # Treat separate legacy records without IDs as distinct people.
+            key = (number, str(owner) if owner is not None else index)
+            if key not in seen:
+                seen.add(key)
+                out.append({"plate": number, "name": obj["firstName"] + " " + obj["lastName"]})
+    return sorted(out, key=lambda row: row["plate"])
+
 
 def get_all_plates():
     item = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}).get('Item')
     if not item or 'plates' not in item:
         return []
     return canonicalize_brivo_plates(item['plates'])
+
+
+def roster_name(plate: str, roster: list) -> str:
+    """Only identify a unique exact match. Never change the observed number."""
+    matches = [row["name"] for row in roster if plate_number(row["plate"]) == plate]
+    if len(matches) > 1:
+        return "Multiple roster matches"
+    return matches[0] if matches else "Not in roster"
+
+
+def lookup_result(plate: str) -> str:
+    roster = get_all_plates()
+    if not roster:
+        return "Roster unavailable"
+    return roster_name(plate, roster)
+
+
+def uploader_name(user: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.-]", "_", user.split("@")[0])
+
+
 # --- API Routes ---
+
+def refresh_carscan():
+    """Run twice daily. Either source can fail without replacing its last good data."""
+    prices_ok = roster_ok = False
+    try:
+        secret = boto3.client("secretsmanager").get_secret_value(SecretId=os.environ["GOOGLE_SECRET_ARN"])
+        usage.refresh_prices(table, json.loads(secret["SecretString"]).get("pricing_api_key"))
+        prices_ok = True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Pricing refresh failed (%s)", type(exc).__name__)
+    try:
+        brivo.get_secrets.cache_clear()
+        save_all_plates()
+        roster_ok = True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Roster refresh failed (%s)", type(exc).__name__)
+    return {"prices": prices_ok, "roster": roster_ok}
+
+
+@router.get("/usage")
+def usage_report():
+    """Return system-wide aggregates only, behind the existing API session guard."""
+    period = (router.current_event.query_string_parameters or {}).get("period", "30d")
+    if period not in ("30d", "6m"):
+        return Response(status_code=400, content_type="application/json", body='{"error":"Bad period"}')
+    data = usage.report(table, period == "6m", datetime.now(timezone.utc).date())
+    return Response(status_code=200, content_type="application/json", body=data.model_dump_json(),
+                    headers={"Cache-Control": "no-store"})
+
 
 @router.get("/upload-url")
 def get_upload_params() -> Dict[str, Any]:
@@ -99,7 +142,7 @@ def get_upload_params() -> Dict[str, Any]:
         # If context not set, this is an error - middleware should have set it
         raise ValueError("user_email not found in context - authentication failed")
     # Create a unique job ID based on timestamp and user
-    job_id = f"uploads/{int(time.time())}-{user.split('@')[0]}.jpg"
+    job_id = f"uploads/{time.time_ns() // 1_000_000}-{uploader_name(user)}.jpg"
 
     presigned = s3_client.generate_presigned_post(
         Bucket=os.environ["BUCKET_NAME"],
@@ -133,7 +176,9 @@ def get_scan_status() -> Dict[str, Any]:
         logger.exception("unknown table %s",table)
 
     item = response.get("Item")
-    if not item:
+    if not item or item.get("processing"):
+        if item and time.time() - int(item["timestamp"]) > SCAN_TIMEOUT_SECONDS:
+            return {"status": "complete", "data": {"result": "Scan timed out"}}
         return {"status": "pending"}
 
     return {"status": "complete", "data": item}
@@ -158,19 +203,29 @@ def get_user_history() -> list:
         return []
     show_all = router.current_event.query_string_parameters.get("show_all") == "1"
     limit = 500 if show_all else 50
-    resp = table.query(
-        KeyConditionExpression=Key("user_email").eq(user),
-        ScanIndexForward=False,
-        Limit=limit,
-    )
-    items = resp.get("Items", [])
+    # Upload keys sort ahead of manual keys, so read each kind and merge by time.
+    items = []
+    for prefix in ("job#uploads/", "job#manual/"):
+        resp = table.query(
+            KeyConditionExpression=Key("user_email").eq(user) & Key("sk").begins_with(prefix),
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        items.extend(resp.get("Items", []))
+    items.sort(key=lambda it: it.get("timestamp", 0), reverse=True)
+    items = items[:limit]
     cutoff = int(time.time()) - (30 * 24 * 3600)  # 30 days ago
     if not show_all:
         items = [it for it in items if it.get("timestamp", 0) >= cutoff]
     # Add display-friendly fields and status; keep raw for future OCR/top_matches
     for it in items:
         it["result_display"] = _format_result_display(it.get("result"))
-        it["plate_display"] = it.get("plate") or "—"
+        it["plate_display"] = " ".join(filter(None, (it.get("state"), it.get("plate")))) or "—"
+        if it.get("processing"):
+            it["status"] = "pending"
+            if time.time() - int(it["timestamp"]) > SCAN_TIMEOUT_SECONDS:
+                it.update(status="failed", result_display="Scan timed out")
+            continue
         it["status"] = "manual" if it.get("image_key") == "manual" else "complete"
     return items
 
@@ -194,7 +249,7 @@ def delete_scan() -> Dict[str, Any]:
             content_type="application/json",
             body=json.dumps({"error": "Invalid sk"}),
         )
-    resp = table.get_item(Key={"user_email": user, "sk": sk})
+    resp = table.get_item(Key={"user_email": user, "sk": sk}, ConsistentRead=True)
     item = resp.get("Item")
     if not item:
         return Response(
@@ -202,17 +257,40 @@ def delete_scan() -> Dict[str, Any]:
             content_type="application/json",
             body=json.dumps({"error": "Not found"}),
         )
-    image_key = item.get("image_key")
-    bucket = os.environ["BUCKET_NAME"]
-    if image_key and image_key != "manual":
-        try:
-            s3_client.delete_object(Bucket=bucket, Key=image_key)
-            logger.info("Deleted S3 object: bucket=%s key=%s user=%s", bucket, image_key, user)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.warning("S3 delete failed (object may not exist): %s", exc)
-    table.delete_item(Key={"user_email": user, "sk": sk})
-    logger.info("Deleted scan: user=%s sk=%s image_key=%s", user, sk, image_key)
+    delete_scan_item(os.environ["BUCKET_NAME"], item)
     return {"deleted": True}
+
+
+def delete_original(bucket, key, etag):
+    """A completed rename already removed the original. Never delete a replacement."""
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in ("NoSuchKey", "NotFound", "404"):
+            raise
+
+
+def delete_scan_item(bucket, item):
+    """Keep the row retryable until S3 succeeds, following a concurrent rename."""
+    job = {"user_email": item["user_email"], "sk": item["sk"]}
+    while item:
+        image = item.get("image_key")
+        if image and image != "manual":
+            source = job["sk"].removeprefix("job#")
+            # A rename may have committed without removing the original.
+            if source.startswith("uploads/") and item.get("source_etag"):
+                delete_original(bucket, source, item["source_etag"])
+                if source != image:
+                    s3_client.delete_object(Bucket=bucket, Key=image)
+            else:
+                s3_client.delete_object(Bucket=bucket, Key=image)
+        try:
+            table.delete_item(Key=job, ConditionExpression="attribute_not_exists(image_key) OR image_key = :image",
+                              ExpressionAttributeValues={":image": image})
+            return
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            # finish_upload moved the image after our read. Delete its new key too.
+            item = table.get_item(Key=job, ConsistentRead=True).get("Item")
 
 
 @router.get("/image-url")
@@ -234,8 +312,9 @@ def get_image_presigned_url() -> Dict[str, Any]:
             content_type="application/json",
             body=json.dumps({"error": "No image for manual entry"}),
         )
-    resp = table.get_item(Key={"user_email": user, "sk": f"job#{key}"})
-    if not resp.get("Item"):
+    resp = table.get_item(Key={"user_email": user, "sk": f"job#{key}"}, ConsistentRead=True)
+    image_key = resp.get("Item", {}).get("image_key")
+    if not image_key or image_key == "manual":
         return Response(
             status_code=404,
             content_type="application/json",
@@ -243,7 +322,7 @@ def get_image_presigned_url() -> Dict[str, Any]:
         )
     url = s3_client.generate_presigned_url(
         "get_object",
-        Params={"Bucket": os.environ["BUCKET_NAME"], "Key": key},
+        Params={"Bucket": os.environ["BUCKET_NAME"], "Key": image_key},
         ExpiresIn=3600,
     )
     return {"url": url}
@@ -267,13 +346,15 @@ def manual_entry() -> Dict[str, Any]:
         raise ValueError("user_email not found in context - authentication failed")
     body = router.current_event.json_body
 
-    plate = body.get("plate", "").upper()
+    plate = plate_number(body.get("plate", ""))
+    if not re.fullmatch("[A-Z0-9]{1,10}", plate):
+        return Response(status_code=400, content_type="application/json",
+                        body='{"error":"Invalid plate"}')
 
     # Generate a unique job_id for manual entries
     job_id = f"manual/{int(time.time())}"
 
-    # Perform Brivo Lookup (currently stubbed)
-    u = brivo.brivo_lookup(plate)
+    u = lookup_result(plate)
 
     item = {
         "user_email": user,
@@ -292,124 +373,139 @@ def manual_entry() -> Dict[str, Any]:
 
     return {"status": "complete", "data": item}
 
-def rekognize(bucket=None, key=None,image_bytes=None) -> dict:
-    """recognize an image that is provided or uploaded"""
-    if os.environ.get('AWS_REGION','')=='local':
-        return []
-    if bucket is not None:
-        image = {"S3Object" : {"Bucket":bucket, "Name":key}}
-    elif image_bytes is not None:
-        image = {"Bytes":image_bytes}
-    else:
-        raise RuntimeError("no image provided")
 
-    rekognition = boto3.client("rekognition")
-    rek_resp = rekognition.detect_text( Image=image )
-    logger.debug("%s",json.dumps(rek_resp,indent=4,default=str))
-    return [
-        {"text": r["DetectedText"], "confidence": r["Confidence"]}
-        for r in rek_resp["TextDetections"]
-        if (r["Type"] in ("WORD", "LINE") and r["Confidence"] > 40)
-        and len(r["DetectedText"]) >= 4
-    ]
+def scan_rates():
+    """Metering is secondary, so unavailable prices must not stop a scan."""
+    try:
+        return usage.current_rates(table)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Using published rates (%s)", type(exc).__name__)
+        return usage.Rates()
 
-# --- Background Event Handling ---
-def handle_s3_event(detail: Dict[str, Any]) -> None:
-    """
-    Triggered by S3 EventBridge...
 
-    Performs LPR, Brivo lookup, and saves to DynamoDB.
-    """
+def save_call(call):
+    """Log a lost usage record instead of discarding the reading it describes."""
+    try:
+        call.save(table)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Usage record %s not saved (%s)", call.call_id, type(exc).__name__)
+
+
+def scan_upload(photo, item, client=None):
+    """Send just the JPEG and optional plate hints. Keep model errors distinct."""
+    from . import gemini  # pylint: disable=import-outside-toplevel
+    roster = get_all_plates()
+    hints = [gemini.Hint(plate=row["plate"]) for row in roster]
+    prompt = gemini.prompt_for(hints)
+    rates = scan_rates()
+    session = nullcontext(client) if client is not None else gemini.client_for(os.environ["GOOGLE_CLOUD_PROJECT"], 35000)
+    with session as model:
+        call = usage.Call(rates=rates)
+        try:
+            reading = gemini.recognize(model, photo, prompt, call)
+            call.outcome = "ok"
+        except Exception as exc:
+            call.outcome = type(exc).__name__
+            raise
+        finally:
+            save_call(call)
+    item.update(plate=reading.plate, state=reading.state, result="Unreadable")
+    if reading.plate:
+        item["result"] = roster_name(reading.plate, roster) if roster else "Roster unavailable"
+
+
+def finish_upload(bucket, key, item):
+    """Resume interrupted renames without paying for a second inference."""
+    user, etag, plate = item["user_email"], item["source_etag"], item.get("plate")
+    job = {"user_email": user, "sk": f"job#{key}"}
+    if not plate:
+        return
+
+    stamp, uploader = key.split("-", 1)
+    destination = f"{stamp}-{plate}-{uploader}"
+    if item["image_key"] == key:
+        try:
+            s3_client.copy_object(Bucket=bucket, Key=destination, CopySource={"Bucket": bucket, "Key": key},
+                                  CopySourceIfMatch=etag, IfNoneMatch="*")
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise
+            existing = s3_client.head_object(Bucket=bucket, Key=destination)
+            if existing["ETag"] != etag or existing["Metadata"].get("user") != user:
+                raise
+        try:
+            table.update_item(Key=job, UpdateExpression="SET image_key = :dest",
+                              ConditionExpression="source_etag = :etag AND image_key IN (:src, :dest)",
+                              ExpressionAttributeValues={":dest": destination, ":src": key, ":etag": etag})
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            if "Item" in table.get_item(Key=job, ConsistentRead=True):
+                raise
+            # The user deleted this scan during the rename, so keep neither copy.
+            s3_client.delete_object(Bucket=bucket, Key=destination)
+            delete_original(bucket, key, etag)
+            return
+    elif item["image_key"] != destination:
+        return
+    delete_original(bucket, key, etag)
+
+
+def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
+    """Only process direct uploads. A rename generates its own S3 copy event."""
     bucket = detail["bucket"]["name"]
     key = detail["object"]["key"]
-    plate = None
-    result_name = None
-    raw_ocr = None
-    ocr_pct = None
-    match_pct = None
-
-    try:       # pylint: disable=too-many-nested-blocks
-        # 1. Retrieve metadata stored during the presigned post
-        logger.info("s3_client=%s bucket=%s key=%s",s3_client,bucket,key)
-        head = s3_client.head_object(Bucket=bucket, Key=key)
-        user = head["Metadata"].get("user")
-
-        ocr_results = rekognize(bucket=bucket, key=key)
-
-        # 1. Try exact match first
-        for det in ocr_results:
-            text = det["text"] if isinstance(det, dict) else det
-            conf = det.get("confidence", 0) if isinstance(det, dict) else 0
-            result_name = brivo.brivo_lookup(text)
-            if result_name:
-                plate = text
-                raw_ocr = text
-                ocr_pct = round(conf, 1) if conf else None
-                match_pct = 100.0  # exact match
-                break
-
-        # 2. Failing that, fuzzy match against all plates in DB
-        if plate is None and ocr_results:
-            plate_strings = [p["plate"] for p in get_all_plates()]
-            if plate_strings:
-                best = None
-                for det in ocr_results:
-                    text = det["text"] if isinstance(det, dict) else det
-                    conf = det.get("confidence", 0) if isinstance(det, dict) else 0
-                    fm = fuzzy_match.find_closest_plate_entry(
-                        plate_strings, text, conf, min_score_thresh=60
-                    )
-                    if fm["matched_record"]:
-                        if best is None:
-                            best = fm
-                            raw_ocr = text
-                        elif fm["composite_score"] > best["composite_score"]:
-                            best = fm
-                            raw_ocr = text
-                if best:
-                    plate = best["matched_record"]
-                    result_name = brivo.brivo_lookup(plate)
-                    raw_ocr = raw_ocr or plate
-                    ocr_pct = round(best["aws_confidence"], 1)
-                    match_pct = round(best["match_score"], 1)
-
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Background processing failed for %s: %s", key, exc)
-
+    if detail.get("reason") == "CopyObject" or not re.fullmatch(r"uploads/\d+-[^/]+\.jpg", key):
+        return
     try:
-        # 4. Save record for frontend polling and history
-        item = {
-            "user_email": user,
-            "sk": f"job#{key}",
-            "plate": plate,
-            "result": result_name,
-            "timestamp": int(time.time()),
-            "image_key": key,
-        }
-        if raw_ocr is not None:
-            item["ocr_text"] = raw_ocr
-        if ocr_pct is not None:
-            item["ocr_pct"] = ocr_pct
-        if match_pct is not None:
-            item["match_pct"] = match_pct
-        table.put_item(Item=item)
-        logger.info("Asynchronous scan complete for %s", key)
-        logger.error("item=%s",json.dumps(item))
-    except Exception:  # pylint: disable=broad-except
-        region = table.meta.client.meta.region_name
-        logger.info(f"DEBUG: Lambda Region={os.environ.get('AWS_REGION')} | Table Region={region} Name={table.name}")
-        logger.exception("table %s put_item failed",table)
+        head = s3_client.head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+            return  # Already moved or deleted.
+        raise
+    user = head["Metadata"]["user"]
+    if key.split("-", 1)[1] != f"{uploader_name(user)}.jpg":
+        return  # A renamed file is not an input, even on manual event replay.
+    etag = head["ETag"]
+    if detail["object"].get("etag", etag).strip('"') != etag.strip('"'):
+        return
+    job = {"user_email": user, "sk": f"job#{key}"}
+    claimed = int(time.time())
+    item = {**job, "image_key": key, "timestamp": claimed, "plate": None,
+            "source_etag": etag, "processing": True, "result": "Processing"}
+    try:
+        # Take over a claim left by an attempt that died, but never one still in progress.
+        table.put_item(Item=item, ConditionExpression="attribute_not_exists(sk) OR "
+                       "(processing = :busy AND source_etag = :etag AND #claimed < :expired)",
+                       ExpressionAttributeNames={"#claimed": "timestamp"},
+                       ExpressionAttributeValues={":busy": True, ":etag": etag,
+                                                  ":expired": claimed - SCAN_TIMEOUT_SECONDS})
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        previous = table.get_item(Key=job, ConsistentRead=True).get("Item")
+        if previous and previous.get("source_etag") == etag and not previous.get("processing"):
+            finish_upload(bucket, key, previous)
+        return
+    try:
+        if client is None and os.getenv("AWS_REGION") == "local":
+            raise RuntimeError("Cloud inference disabled locally")
+        photo = s3_client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read()
+        scan_upload(photo, item, client)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Scan failed (%s)", type(exc).__name__)
+        item["result"] = "Scan failed"
+    del item["processing"]
+    # The claim time stops a superseded attempt from overwriting its replacement.
+    table.put_item(Item=item, ConditionExpression="processing = :busy AND source_etag = :etag AND #claimed = :claimed",
+                   ExpressionAttributeNames={"#claimed": "timestamp"},
+                   ExpressionAttributeValues={":busy": True, ":etag": etag, ":claimed": claimed})
+    finish_upload(bucket, key, item)
+
 
 def main():
     parser = argparse.ArgumentParser(description='License Plate CLI tester',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--rekognize", help="analyze a file with rekognition" , type=Path)
     parser.add_argument("--store-plates", help='store all the plates in the DynamoDB database', action='store_true')
     parser.add_argument("--store-file", help="When storing all plates, also write the JSON to this file",type=Path)
     parser.add_argument("--search", help="try to match a plate to the database")
     args = parser.parse_args()
-    if args.rekognize:
-        print(json.dumps(rekognize(image_bytes=args.rekognize.read_bytes()),indent=4,default=str))
     if args.store_plates:
         save_all_plates(verbose=True,store_file=args.store_file)
     if args.search:

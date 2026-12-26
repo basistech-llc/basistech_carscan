@@ -248,6 +248,7 @@ def handle_oidc_redirect_stateless(
         "sub": claims.get("sub"),
         "email": claims.get("email"),
         "email_verified": claims.get("email_verified"),
+        "hd": claims.get("hd"),
         "name": claims.get("name"),
         "given_name": claims.get("given_name"),
         "family_name": claims.get("family_name"),

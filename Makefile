@@ -5,9 +5,12 @@
 # AWS_REGION=local make pytest                  Local testing
 # AWS_REGION=us-east-2 make sam-deploy          Deployment
 
+# AWS_PROFILE selects Basis SSO. AWS_REGION selects deployment or local services.
+# .envrc also sets OP_BYPASS_AWS for shells with the 1Password AWS wrapper.
 export AWS_PROFILE=basistech
-
-
+BASIS_ACCOUNT := 101576635312
+BASIS_REGION := us-east-2
+BASIS_AWS := command aws --profile basistech --region $(BASIS_REGION) --no-cli-pager
 
 ################################################################
 ## Bring in combined makefile
@@ -42,9 +45,20 @@ local-s3-event:
 dump-scans:
 	aws dynamodb scan  --table-name cala-garage-scans  | cat
 
-store-and-write-plates:
-	aws sts get-caller-identity # make sure we are still active
-	poetry run python  -m src.app.carscan --store-plates --store-file all_plates.json
+# BRIVO_SECRET_ARN is the AWS read fallback when local Brivo credentials are absent.
+.PHONY: brivo-check
+ifeq ($(MAKECMDGOALS),brivo-check)
+override ARGS := $(value ARGS)
+export ARGS
+endif
+brivo-check:
+	@set -f; poetry run python -m src.app.brivo --check $$ARGS
+
+# Both targets read AWSCURRENT with Basis SSO, then write local and AWS rosters.
+# The profile and region are explicit even under Makefile.dev's local defaults.
+.PHONY: brivo-refresh store-and-write-plates
+brivo-refresh store-and-write-plates: bin/DynamoDBLocal.jar
+	@poetry run python -u -m tools.brivo_refresh
 
 ################################################################
 
@@ -60,6 +74,54 @@ upload-brivo-oidc-secret:
 	--secret-string file://secrets/brivo_combined_secrets.json
 
 
-login:
-	echo SSO start URL: https://basistech.awsapps.com/start/#
-	echo SSO region: us-east-1
+.PHONY: login aws-login login-device whoami logout
+aws-login: login
+
+login login-device whoami:
+	@echo 'SSO start URL: https://basistech.awsapps.com/start/#'
+	@echo 'SSO region: us-east-1'
+	@echo 'Profile: basistech  Region: $(BASIS_REGION)'
+	@set -e; arn=; \
+	identity() { $(BASIS_AWS) sts get-caller-identity --query Arn --output text; }; \
+	case "$@" in \
+	  login-device) $(BASIS_AWS) sso login --use-device-code --no-browser ;; \
+	  login) arn=$$(identity 2>&1) || { \
+	    case "$$arn" in \
+	      *"SSO session"*|*"Error loading SSO Token"*|*"Error when retrieving token"*|*"Token has expired"*) \
+	        $(BASIS_AWS) sso login; arn= ;; \
+	      *) echo "$$arn" >&2; exit 1 ;; \
+	    esac; \
+	  } ;; \
+	esac; \
+	if [ -z "$$arn" ]; then arn=$$(identity); fi; \
+	echo "Identity: $$arn"; \
+	case "$$arn" in \
+	  arn:aws:sts::$(BASIS_ACCOUNT):assumed-role/*) echo "Account: $(BASIS_ACCOUNT)" ;; \
+	  *) echo 'Expected a Basis assumed role. Stopping.' >&2; exit 1 ;; \
+	esac
+
+logout:
+	@printf 'AWS SSO logout clears cached sessions across ALL profiles. Type logout to confirm: '; \
+	read -r answer && [ "$$answer" = logout ] || { echo 'Cancelled.'; exit 1; }; \
+	$(BASIS_AWS) sso logout
+
+# GOOGLE_CLOUD_PROJECT selects the billed project. GOOGLE_APPLICATION_CREDENTIALS
+# optionally points ADC to a federation config. ARGS supplies trusted CLI arguments.
+GEMINI_RUN = uv run --no-project --python 3.13 --with 'google-genai==3.12.0' --with 'pydantic>=2.12,<3' --with pillow-heif==1.9.0 --with boto3 --with requests
+.PHONY: gemini-scan gemini-test
+gemini-scan:
+	@$(GEMINI_RUN) python -m tools.gemini_scan $(ARGS)
+
+gemini-test:
+	@$(GEMINI_RUN) --with pytest python -m pytest -c /dev/null -p no:cacheprovider -q tools/test_gemini_scan.py
+
+# GOOGLE_SECRET_ARN points Lambda to the Google secret with pricing_api_key.
+# CARSCAN_PRICING_API_KEY optionally refreshes local rates.
+# Desktop usage always goes to a loopback-only DynamoDB Local client.
+gemini-sync:
+	@$(GEMINI_RUN) python -m tools.gemini_scan --sync
+
+.PHONY: gemini-db
+gemini-db: bin/DynamoDBLocal.jar
+	@mkdir -p var/gemini-db
+	java -Djava.library.path=bin/DynamoDBLocal_lib -jar bin/DynamoDBLocal.jar -sharedDb -dbPath var/gemini-db -port 18430

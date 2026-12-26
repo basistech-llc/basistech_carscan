@@ -9,10 +9,6 @@ packages = [
     { include = "app", from = "src" },
 ]
 
-[tool.env]
-AWS_PROFILE = "basistech"
-AWS_REGION = "us-east-2"
-
 [tool.poetry.dependencies]
 python = ">=3.13,<3.14"
 boto3 = "^1.40.71"
@@ -29,6 +25,7 @@ pytest-cov = "^7.0.0"
 aws-lambda-powertools = "^3.24.0"
 botocore = {extras = ["crt"], version = "^1.42.41"}
 rapidfuzz = "^3.14.3"
+google-genai = "3.12.0"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
