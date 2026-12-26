@@ -62,9 +62,11 @@ def photo_bytes(path: Path) -> bytes:
         raise ValueError("Unsupported photo type")
     with Image.open(path) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
-        image.info.clear()
+        frame = Image.new("RGB", (640, 480), (114, 114, 114))
+        image.thumbnail(frame.size, Image.Resampling.LANCZOS)
+        frame.paste(image, ((frame.width - image.width) // 2, (frame.height - image.height) // 2))
         output = io.BytesIO()
-        image.save(output, "JPEG", quality=95, subsampling=0)
+        frame.save(output, "JPEG", quality=95)
         return output.getvalue()
 
 

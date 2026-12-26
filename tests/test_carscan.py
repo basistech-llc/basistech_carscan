@@ -507,6 +507,7 @@ def test_renamed_upload(api_event):
         with fake_gemini({"plate": "001ABC", "state": "MA", "readable": True}, key) as (client, requests):
             carscan.handle_s3_event(event, client)
         assert len(requests) == 1 and base64.b64encode(image) in requests[0]
+        assert json.loads(requests[0])["generationConfig"]["thinkingConfig"]["thinking_level"] == "LOW"
         assert user.encode() not in requests[0]
         usage, = delete_usage(key)
         assert usage["outcome"] == "ok" and usage["estimated_usd"] > 0

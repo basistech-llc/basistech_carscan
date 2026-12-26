@@ -126,7 +126,13 @@ Starting another scan, submitting a manual lookup or returning to live video
 discards earlier results. A request already received by the server may still
 appear in history. Deletion follows changes to the image key during a rename.
 
-Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen.
+Camera and library scans fit the entire image into a 640 × 480 JPEG before
+upload. Gray padding preserves the aspect ratio without cropping or enlarging
+small photos. The clock appears only on the live preview. S3 stores the
+resized JPEG. The original library photo stays on the device.
+
+Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen
+with LOW thinking.
 It sends no roster owner names. A conditional job write prevents duplicate
 delivery from resubmitting the same upload. If an attempt dies, a redelivery
 after 60 seconds takes over the job and sends the photo again. Failed scans and unreadable
@@ -249,7 +255,8 @@ on the global endpoint. Each photo is a separate billable request. Check that
 global processing is approved for these photos and any roster before use.
 Directories are scanned in filename order without recursion. JPEG, PNG, WebP,
 HEIC and HEIF files are rotated according to EXIF and re-encoded as JPEG without
-original metadata. Pixel dimensions are preserved after rotation. Visible details in the entire photo are transmitted.
+original metadata. The CLI uses the same 640 × 480 padded frame and LOW thinking
+as the web scanner. Visible details in the entire photo are transmitted.
 
 Omit `--plates` for an independent reading. With it, **every request includes
 the roster hints**. The input is a JSON array such as
