@@ -1,6 +1,8 @@
 """Lambda entrypoint and global routing setup for CarScan."""
 
 import os
+import platform
+from zoneinfo import ZoneInfo
 import logging
 import time
 import json
@@ -12,6 +14,7 @@ import mimetypes
 from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler import APIGatewayHttpResolver, Response, content_types
 from aws_lambda_powertools.shared.cookies import Cookie, SameSite
+from pydantic import BaseModel
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
@@ -183,6 +186,7 @@ def auth_callback() -> Response:
     session_cookie = Cookie(
         name="user_session",
         value=signed_value,
+        max_age=COOKIE_MAX_AGE,
         path="/",
         http_only=True,
         same_site=SameSite.LAX_MODE,
@@ -230,12 +234,50 @@ def serve_index() -> Response:
         logger.error("Failed to load template %s: %s", template_name, exc)
         return Response(status_code=404, body="Not Found")
 
+
+RELEASE_FILE = Path(__file__).with_name("release.json")
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+class Release(BaseModel):
+    """Public build metadata, absent when running directly from source."""
+    commit: str = "n/a"
+    committed_at: datetime | None = None
+    deployed_at: datetime | None = None
+
+
+def release_info() -> Release:
+    if RELEASE_FILE.is_file():
+        return Release.model_validate_json(RELEASE_FILE.read_bytes())
+    return Release()
+
+
+def eastern_stamp(stamp: datetime | None) -> str:
+    if stamp is None:
+        return "n/a"
+    return stamp.astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+@app.get("/ver")
+def version_report() -> Response:
+    """Show the running Python version and the revision packaged by SAM."""
+    release = release_info()
+    return Response(status_code=200, content_type="text/plain; charset=utf-8", headers=NO_STORE,
+                    body=(f"CarScan {__version__}\n"
+                          f"Python {platform.python_version()}\n"
+                          f"Git commit {release.commit}\n"
+                          f"Committed {eastern_stamp(release.committed_at)}\n"
+                          f"Deployed {eastern_stamp(release.deployed_at)}\n"))
+
+
 @app.get("/version")
 def get_version():
-    return Response(status_code=200,
+    deployed = release_info().deployed_at
+    return Response(status_code=200, headers=NO_STORE,
                     content_type=content_types.APPLICATION_JSON,
-                    body={'version':__version__,
-                          'DEPLOYMENT_TIMESTAMP':os.environ.get('DEPLOYMENT_TIMESTAMP','n/a')})
+                    body={'version': __version__,
+                          'DEPLOYMENT_TIMESTAMP': deployed.isoformat() if deployed else 'n/a'})
+
 
 @app.get("/auth/logout")
 def auth_logout() -> Response:

@@ -1,4 +1,5 @@
 import urllib.parse
+from http.cookies import SimpleCookie
 from datetime import datetime, timezone
 import requests
 
@@ -46,7 +47,18 @@ def test_end_to_end_oidc_stateless(fake_idp_server, monkeypatch):
     event = http_event("GET", "/auth/callback")
     event["queryStringParameters"] = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(redirect).query))
     start = datetime.now(timezone.utc)
-    assert lambda_handler(event, {})["statusCode"] == 302
+    callback = lambda_handler(event, {})
+    assert callback["statusCode"] == 302
+    cookie = SimpleCookie(callback["cookies"][0])["user_session"]
+    assert cookie["max-age"] == "604800"
+    assert cookie["secure"] and cookie["httponly"] and cookie["samesite"].lower() == "lax"
+    assert cookie["path"] == "/"
+    request = http_event("GET", "/api/history")
+    request["cookies"] = [f"user_session={cookie.value}"]
+    assert lambda_handler(request, {})["statusCode"] == 200
+    logout = lambda_handler(http_event("GET", "/auth/logout"), {})
+    cleared = SimpleCookie(logout["cookies"][0])["user_session"]
+    assert not cleared.value and cleared["path"] == "/" and "1970" in cleared["expires"]
     rows = audit_log.events(carscan.dynamodb.Table(audit.TABLE), start, datetime.now(timezone.utc))
     row, = rows
     assert row["action"] == "login" and row["actor"] == "alice@basistech.com" and row["outcome"] == "success"
