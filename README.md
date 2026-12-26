@@ -19,12 +19,16 @@ Keep optional workstation settings in the ignored `.env.local`.
 - `make login-device` starts a new device-code login for use in a browser of your choice.
 - `make logout` requires confirmation because AWS clears cached SSO sessions across profiles.
 
+Run `npm ci` to install the project ESLint and JavaScript tests.
 Use `AWS_REGION=local make check` for local tests without SSO. This starts
 DynamoDB Local (Java 17+) and MinIO (built with Go) in separate directories
 under `var/`. The Makefile pins `AWS_ENDPOINT_URL_DYNAMODB` and
 `AWS_ENDPOINT_URL_S3` to loopback ports 18431 and 18432. MinIO uses 18433
 for its console. The service helper uses `lsof` to verify each listener belongs
 to this checkout. Run `make stop_local_dynamodb stop_local_minio` to stop them.
+`make delete-local` removes only `var/test-dynamodb` and `var/test-minio`.
+`make wipe-local` also restarts them with a fresh table and bucket. Both
+preserve desktop scanner data, pending usage and reports.
 
 Both SAM deployment targets require `AWS_REGION=us-east-2`, check the Basis
 identity before building, and run checks before deployment. The supplied
@@ -126,7 +130,9 @@ after 60 seconds takes over the job and sends the photo again. Failed scans and 
 photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
 A failed or empty refresh leaves the saved roster intact. A unique exact match
-after normalizing case, spaces and hyphens identifies an owner. Unlisted
+after normalizing case, spaces and hyphens identifies an owner. Repeated
+entries for one Brivo user count once. Distinct user IDs remain ambiguous
+even when names match. Lookup and Gemini hints share the parser. Unlisted
 numbers remain visible without being replaced by a similar registered number.
 
 New upload names start with Unix milliseconds and the signed-in uploader's
@@ -245,7 +251,9 @@ the roster hints**. The input is a JSON array such as
 export lacks states. Only plate and optional two-letter US state or DC are
 used. Names and IDs in separate fields are discarded. The parser drops text
 from the first opening parenthesis, splits commas, ampersands, slashes,
-semicolons and spaced dashes, and removes spaces and hyphens. It skips blanks
+semicolons and spaced dashes, and removes spaces and hyphens. For older
+entries, an unspaced dash separates plates when each part exceeds four
+characters excluding spaces. It skips blanks
 and unsupported numbers. Inspect free-text fields before use, since short
 notes could resemble plates. Hints can bias results. Compare runs with and
 without hints before relying on matches.

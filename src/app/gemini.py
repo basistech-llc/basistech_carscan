@@ -11,6 +11,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
+from .plates import parse_plates
 from .usage import Call, MODEL
 
 STATES = set("""
@@ -60,15 +61,9 @@ def normalize(rows: list[Hint]) -> tuple[list[Hint], int]:
         state = row.state.strip().upper() if row.state else None
         if state and state not in STATES:
             raise ValueError("Expected two-letter US state or DC")
-        for value in re.split(r"[,;&/]|\s+-\s+", row.plate.partition("(")[0]):
-            if not re.fullmatch("[a-zA-Z0-9 -]+", value):
-                skipped += 1
-                continue
-            plate = re.sub("[ -]", "", value).upper()
-            if 1 <= len(plate) <= 10:
-                hints.append(Hint(plate=plate, state=state or None))
-            else:
-                skipped += 1
+        numbers, rejected = parse_plates(row.plate)
+        skipped += rejected
+        hints.extend(Hint(plate=number, state=state or None) for number in numbers)
     return hints, skipped
 
 

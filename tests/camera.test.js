@@ -223,4 +223,16 @@ test('an unreadable library photo is reported and never uploaded', async () => {
   assert.deepStrictEqual(sent, []);
 });
 
+test('a rejected deletion reports failure and keeps the photo open', async () => {
+  const modal = dom.window.document.createElement('div');
+  modal.id = 'image-modal';
+  dom.window.document.body.appendChild(modal);
+  let message;
+  dom.window.alert = text => { message = text; };
+  dom.window.fetch = () => reply({}, 500);
+  await dom.window.deleteScan('job#uploads/photo.jpg', true);
+  assert.match(message, /Could not delete/);
+  assert.ok(!modal.classList.contains('hidden'));
+});
+
 after(() => dom.window.close());

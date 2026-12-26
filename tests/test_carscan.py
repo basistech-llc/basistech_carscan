@@ -16,7 +16,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
-from app import carscan
+from app import carscan, gemini
 from app.carscan import s3_client, table
 from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
@@ -170,6 +170,20 @@ def test_canonicalize_brivo_plates():
     cplates = carscan.canonicalize_brivo_plates(plates)
     assert len(plates) <= len(cplates)
     assert all( ( len(cplate['plate']) in [6,7] for cplate in cplates ) )
+
+
+def test_roster_and_hints_agree_on_mixed_fields():
+    field = "ABC123/xyz789; ABC 123, KE-123 & ABC123 - JKL789 (note)"
+    person = {"firstName": "Sam", "lastName": "Lee", "id": 12, "plate": field}
+    roster = carscan.canonicalize_brivo_plates([person, {**person, "plate": "ABC123"}])
+    hints, skipped = gemini.normalize([gemini.Hint(plate=field)])
+    assert not skipped
+    assert {hint.plate for hint in hints} == {"ABC123", "XYZ789", "KE123", "JKL789"}
+    assert roster == [{"plate": number, "name": "Sam Lee"} for number in sorted({h.plate for h in hints})]
+    assert carscan.roster_name("ABC123", roster) == "Sam Lee"
+    # Equal names cannot disambiguate two different Brivo accounts.
+    roster = carscan.canonicalize_brivo_plates([person, {**person, "id": 13, "plate": "ABC123"}])
+    assert carscan.roster_name("ABC123", roster) == "Multiple roster matches"
 
 
 def test_all_plates_api_mocked(api_event):
@@ -413,6 +427,37 @@ def test_delete_follows_rename_after_read():
     carscan.delete_scan_item(bucket, stale)
     assert "Item" not in table.get_item(Key=job, ConsistentRead=True)
     assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=f"uploads/{stamp}-")["KeyCount"]
+
+
+def test_delete_renamed_scan_with_missing_source():
+    """MinIO accepts a missing conditional target. Supply the AWS error for that request only."""
+    bucket = os.environ["TEST_BUCKET"]
+    user = f"missing-{uuid.uuid4().hex}@basistech.com"
+    key = f"uploads/{time.time_ns()}-{carscan.uploader_name(user)}.jpg"
+    destination = key.replace("-", "-ABC123-", 1)
+    job = {"user_email": user, "sk": f"job#{key}"}
+    etag = s3_client.put_object(Bucket=bucket, Key=destination, Body=b"photo")["ETag"]
+    item = {**job, "image_key": destination, "source_etag": etag}
+    table.put_item(Item=item)
+    missing = []
+
+    def missing_original(params, **_kwargs):
+        if params["Key"] == key and params.get("IfMatch") == etag:
+            missing.append(key)
+            raise ClientError({"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+                              "DeleteObject")
+
+    event = "before-parameter-build.s3.DeleteObject"
+    s3_client.meta.events.register(event, missing_original)
+    try:
+        carscan.delete_scan_item(bucket, item)
+        assert missing == [key]
+        assert "Item" not in table.get_item(Key=job, ConsistentRead=True)
+        assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=destination)["KeyCount"]
+    finally:
+        s3_client.meta.events.unregister(event, missing_original)
+        table.delete_item(Key=job)
+        s3_client.delete_object(Bucket=bucket, Key=destination)
 
 
 def test_metering_failure_keeps_scanning(monkeypatch):

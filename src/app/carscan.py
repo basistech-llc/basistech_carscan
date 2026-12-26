@@ -31,6 +31,7 @@ from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
 from . import brivo, usage
+from .plates import parse_plates, plate_number
 
 logger = Logger(child=True)
 router = Router()                  # pylint: disable=not-callable
@@ -59,46 +60,27 @@ def save_all_plates(verbose=False,store_file:Path|None = None):
                          'timestamp':int(time.time())})
 
 
-RE_PARENS = re.compile(r"\(.*\)")
 def canonicalize_brivo_plates(obj_array):
-    """Given the database of brivo plates, transform into an array of objects with 'plate' and 'name'"""
+    """Keep one row per plate and owner without exposing IDs to the browser."""
     out = []
-    for obj in obj_array:
-        work = RE_PARENS.sub("", obj.get('plate', '') or '')
-        work = work.replace(" ", "")
-        if not work:
-            continue
-        if "," in work:
-            plates = work.split(",")
-        elif "&" in work:
-            plates = work.split("&")
-        elif "-" in work:
-            # the "-" might be in a single plate or it might separate two plates.
-            # If everything separated is larger than 4 characters, it is separating two plates
-            candidates = work.split("-")
-            if all( (len(candidate) > 4 for candidate in candidates ) ):
-                plates = candidates
-            else:
-                plates = [work.replace("-","")]
-        else:
-            plates = [work]
-        for plate in plates:
-            p = plate.strip()
-            if not p:
-                continue
-            out.append({'plate': p, 'name': obj['firstName'] + ' ' + obj['lastName']})
-    out.sort(key=lambda a:a['plate'])
-    return out
+    seen = set()
+    for index, obj in enumerate(obj_array):
+        numbers, _ = parse_plates(obj.get("plate") or "")
+        owner = obj.get("id")
+        for number in numbers:
+            # Treat separate legacy records without IDs as distinct people.
+            key = (number, str(owner) if owner is not None else index)
+            if key not in seen:
+                seen.add(key)
+                out.append({"plate": number, "name": obj["firstName"] + " " + obj["lastName"]})
+    return sorted(out, key=lambda row: row["plate"])
+
 
 def get_all_plates():
     item = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}).get('Item')
     if not item or 'plates' not in item:
         return []
     return canonicalize_brivo_plates(item['plates'])
-
-
-def plate_number(text: str) -> str:
-    return re.sub(r"[ -]", "", text).upper()
 
 
 def roster_name(plate: str, roster: list) -> str:
@@ -279,6 +261,15 @@ def delete_scan() -> Dict[str, Any]:
     return {"deleted": True}
 
 
+def delete_original(bucket, key, etag):
+    """A completed rename already removed the original. Never delete a replacement."""
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in ("NoSuchKey", "NotFound", "404"):
+            raise
+
+
 def delete_scan_item(bucket, item):
     """Keep the row retryable until S3 succeeds, following a concurrent rename."""
     job = {"user_email": item["user_email"], "sk": item["sk"]}
@@ -286,10 +277,13 @@ def delete_scan_item(bucket, item):
         image = item.get("image_key")
         if image and image != "manual":
             source = job["sk"].removeprefix("job#")
-            if source != image and source.startswith("uploads/") and item.get("source_etag"):
-                # The rename may have committed without removing its original.
-                s3_client.delete_object(Bucket=bucket, Key=source, IfMatch=item["source_etag"])
-            s3_client.delete_object(Bucket=bucket, Key=image)
+            # A rename may have committed without removing the original.
+            if source.startswith("uploads/") and item.get("source_etag"):
+                delete_original(bucket, source, item["source_etag"])
+                if source != image:
+                    s3_client.delete_object(Bucket=bucket, Key=image)
+            else:
+                s3_client.delete_object(Bucket=bucket, Key=image)
         try:
             table.delete_item(Key=job, ConditionExpression="attribute_not_exists(image_key) OR image_key = :image",
                               ExpressionAttributeValues={":image": image})
@@ -401,7 +395,7 @@ def scan_upload(photo, item, client=None):
     """Send just the JPEG and optional plate hints. Keep model errors distinct."""
     from . import gemini  # pylint: disable=import-outside-toplevel
     roster = get_all_plates()
-    hints, _ = gemini.normalize([gemini.Hint(plate=row["plate"]) for row in roster])
+    hints = [gemini.Hint(plate=row["plate"]) for row in roster]
     prompt = gemini.prompt_for(hints)
     rates = scan_rates()
     session = nullcontext(client) if client is not None else gemini.client_for(os.environ["GOOGLE_CLOUD_PROJECT"], 35000)
@@ -447,12 +441,12 @@ def finish_upload(bucket, key, item):
             if "Item" in table.get_item(Key=job, ConsistentRead=True):
                 raise
             # The user deleted this scan during the rename, so keep neither copy.
-            for path in (destination, key):
-                s3_client.delete_object(Bucket=bucket, Key=path)
+            s3_client.delete_object(Bucket=bucket, Key=destination)
+            delete_original(bucket, key, etag)
             return
     elif item["image_key"] != destination:
         return
-    s3_client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+    delete_original(bucket, key, etag)
 
 
 def handle_s3_event(detail: Dict[str, Any], client=None) -> None:

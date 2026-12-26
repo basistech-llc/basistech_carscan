@@ -42,8 +42,6 @@ endif
 endif
 
 PYR := .venv/pyvenv.cfg
-DYR := bin/DynamoDBLocal.jar
-SYR := bin/minio
 TS_FILES := $(wildcard *.ts */*.ts)
 JS_FILES := $(TS_FILES:.ts=.js)
 
@@ -165,21 +163,12 @@ pytest-selenium: $(PYR)
 ################################################################
 ### Debug targets to develop and run locally.
 
-wipe-local: $(DYR) $(SYR)
-	@echo wiping all local artifacts and remaking the local bucket.
-	bin/local_minio_control.bash stop
-	bin/local_dynamodb_control.bash stop
-	/bin/rm -rf var
-	mkdir -p var
-	bin/local_minio_control.bash start
-	bin/local_dynamodb_control.bash start
-	make make-local-bucket
+.PHONY: wipe-local delete-local
+wipe-local: delete-local
+	$(MAKE) AWS_REGION=local ensure-local-services
 
-delete-local: $(DYR) $(SYR)
-	@echo deleting all local artifacts
-	bin/local_minio_control.bash stop
-	bin/local_dynamodb_control.bash stop
-	/bin/rm -rf var
+delete-local: stop_local_minio stop_local_dynamodb
+	/bin/rm -rf var/test-dynamodb var/test-minio
 
 FUNCTION_NAME ?= MyLambdaFunction
 
@@ -194,27 +183,9 @@ run-local-api:
 ################################################################
 ### JavaScript
 
+.PHONY: eslint
 eslint:
-	if command -v eslint >/dev/null 2>&1; then \
-		JS_FILES=""; \
-		if [ -d $(STATIC_DIR) ]; then \
-			for f in $(STATIC_DIR)/*.js; do \
-				if [ -f "$$f" ]; then JS_FILES="$$JS_FILES $$f"; fi; \
-			done; \
-		fi; \
-		if [ -d $(TEMPLATES_DIR) ]; then \
-			for f in $(TEMPLATES_DIR)/*.js; do \
-				if [ -f "$$f" ]; then JS_FILES="$$JS_FILES $$f"; fi; \
-			done; \
-		fi; \
-		if [ -n "$$JS_FILES" ]; then \
-			eslint $$JS_FILES; \
-		else \
-			echo "No JavaScript files found to lint"; \
-		fi; \
-	else \
-		echo "eslint not found, skipping JavaScript linting (install with: npm install -g eslint)"; \
-	fi
+	./node_modules/.bin/eslint $(wildcard $(STATIC_DIR)/*.js $(TEMPLATES_DIR)/*.js)
 
 jscoverage:
 	if [ -d $(STATIC_DIR) ]; then NODE_ENV=test NODE_PATH=$(STATIC_DIR) npm run coverage; NODE_PATH=$(STATIC_DIR) npm test ; fi

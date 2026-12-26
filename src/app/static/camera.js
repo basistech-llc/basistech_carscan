@@ -389,7 +389,7 @@ async function showImageModal(imageKey) {
   if (!modal || !img) return;
   img.src = url;
   if (deleteBtn) {
-    deleteBtn.onclick = (e) => { e.stopPropagation(); deleteScanAndClose(sk); };
+    deleteBtn.onclick = (e) => { e.stopPropagation(); deleteScan(sk, true); };
   }
   modal.classList.remove('hidden');
 }
@@ -402,21 +402,17 @@ function closeImageModal() {
   if (img) img.removeAttribute('src');
 }
 
-async function deleteScanAndClose(sk) {
-  const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
-  if (res.ok) {
-    closeImageModal();
-    loadHistory(historyShowAll);
+/** Delete from the history list or its photo preview. Keep failures visible for retry. */
+async function deleteScan(sk, fromModal = false) {
+  try {
+    const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Delete failed');
+  } catch {
+    alert('Could not delete the scan. Refresh history and try again.');
+    return;
   }
-}
-
-/** Delete scan from list. Called from onclick in history item. */
-// eslint-disable-next-line no-unused-vars
-async function deleteScan(sk) {
-  const res = await apiCall(`api/scan?sk=${encodeURIComponent(sk)}`, { method: 'DELETE' });
-  if (res.ok) {
-    loadHistory(historyShowAll);
-  }
+  if (fromModal) closeImageModal();
+  loadHistory(historyShowAll);
 }
 
 function showSaveNotImplemented() {
