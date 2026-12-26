@@ -112,11 +112,11 @@ install-playright:
 ##
 .PHONY: pylint mypy black-reformat black-check
 
-## Use this targt for static analysis of the python files used for deployment
+# PYTHONPATH lets Pylint resolve repository tools imported by the tests.
 PYLINT_OPTS:=--output-format=parseable --fail-under=$(PYLINT_THRESHOLD) --verbose
 
 pylint: $(PYR)
-	poetry run python -m pylint $(PYLINT_OPTS) src tests tools/audit_log.py
+	PYTHONPATH="$(CURDIR)" poetry run pylint $(PYLINT_OPTS) src tests tools/audit_log.py
 
 ## Mypy static analysis
 mypy: $(PYR)

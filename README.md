@@ -23,6 +23,7 @@ Use Node.js 24, as in CI, and run `npm ci` to install ESLint and the JavaScript
 test dependencies. Node 26 fails to load the pinned coverage tool's yargs
 dependency. `make jscoverage` runs the tests and checks that the coverage
 report includes `camera.js`.
+The lint target sets `PYTHONPATH` to the checkout root to resolve CLI imports.
 Use `AWS_REGION=local make check` for local tests without SSO. This starts
 DynamoDB Local (Java 17+) and MinIO (built with Go) in separate directories
 under `var/`. The Makefile pins `AWS_ENDPOINT_URL_DYNAMODB` and

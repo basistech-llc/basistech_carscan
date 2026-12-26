@@ -13,7 +13,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.config import Config
 
-from src.app import audit
+from app import audit
 
 EASTERN = ZoneInfo("America/New_York")
 CURSOR = "LastEvaluatedKey"
