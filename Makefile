@@ -54,6 +54,12 @@ endif
 brivo-check:
 	@set -f; poetry run python -m src.app.brivo --check $$ARGS
 
+# HOURS selects the rolling Brivo audit window (12 or 24 hours). Read only.
+HOURS ?= 24
+.PHONY: brivo-changes
+brivo-changes:
+	@poetry run python -m tools.brivo_changes --hours $(HOURS)
+
 # Both targets read AWSCURRENT with Basis SSO, then write local and AWS rosters.
 # The profile and region are explicit even under Makefile.dev's local defaults.
 .PHONY: brivo-refresh store-and-write-plates
@@ -135,3 +141,8 @@ crop-experiment:
 .PHONY: crop-test
 crop-test:
 	@$(CROP_RUN) --with pytest python -m pytest -c /dev/null -p no:cacheprovider -q tools/test_crop_experiment.py
+
+# Preview scan TTLs in Basis AWS. ARGS=--apply fills missing future expirations.
+.PHONY: scan-retention
+scan-retention:
+	poetry run python -m app.retention $(ARGS)

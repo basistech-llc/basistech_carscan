@@ -15,7 +15,19 @@ from google.oauth2.credentials import Credentials
 from PIL import Image
 import pytest
 
-from tools import brivo_refresh, gemini_scan as scanner
+from tools import brivo_changes, brivo_refresh, gemini_scan as scanner
+
+
+def test_audit_change_summary():
+    """Keep the edited user distinct from the administrator and discard private values."""
+    event = brivo_changes.Event.model_validate({
+        "uuid": "change", "processed": "2026-07-01T02:00:05Z", "occurred": "2026-07-01T02:00:00Z",
+        "securityAction": {"action": "Modify User"}, "actor": {"id": 99, "name": "Private"},
+        "eventObject": {"id": 23, "name": "Private"},
+        "eventData": {"propertyChanges": [{"property": "cf_Auto 2 Registration-Plate Number",
+                                           "previousValue": "", "currentValue": "PRIVATE"}]}})
+    assert event.summary() == "2026-06-30 10:00:00 PM EDT  Modify User  target=23  cf_Auto 2 Registration-Plate Number"
+    assert "private" not in event.model_dump_json().lower()
 
 
 @pytest.fixture
@@ -49,7 +61,9 @@ def test_batch(tmp_path, capsys, desktop_table):
     paths = list(scanner.photos([tmp_path]))
     assert paths == list(scanner.photos([tmp_path / name for name in ("a.JPG", "b.png", "c.png", "d.png")]))
     with Image.open(io.BytesIO(scanner.photo_bytes(paths[0]))) as decoded:
-        assert decoded.size == (10, 30) and not decoded.getexif()
+        assert decoded.size == (640, 480) and not decoded.getexif()
+        assert decoded.getpixel((320, 250))[0] < 20  # Rotated upright, no enlargement.
+        assert decoded.getpixel((330, 240))[0] > 90
 
     requests = []
     replies = iter(['{"plate":"001ABC","state":null,"readable":true}',
@@ -103,6 +117,7 @@ def test_batch(tmp_path, capsys, desktop_table):
     assert rejected.estimated_usd is None and rejected.elapsed_ms >= 0
     assert all(c.outcome == "ok" and str(c.estimated_usd) == "0.000234" for c in calls)
     for url, body in requests:
+        assert body["generationConfig"]["thinkingConfig"]["thinking_level"] == "LOW"
         assert "locations/global/publishers/google/models/gemini-4-hydrogen:generateContent" in url
         prompt, photo = body["contents"][0]["parts"]
         assert "private" not in prompt["text"]

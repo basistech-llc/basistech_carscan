@@ -1,6 +1,7 @@
 """Tests for CarScan Lambda functions."""
 
 import base64
+from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 import json
 import time
@@ -16,7 +17,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
-from app import carscan, gemini
+from app import carscan, gemini, retention
 from app.carscan import s3_client, table
 from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
@@ -192,7 +193,7 @@ def test_all_plates_api_mocked(api_event):
 
     plates = json.loads(PLATES_FAKE.read_text())
     fake = carscan.canonicalize_brivo_plates(plates)
-    with patch.object(carscan, "get_all_plates", return_value=fake):
+    with patch.object(carscan, "roster_snapshot", return_value=(fake, 1700000000)):
         ev = _http_event("GET", "/api/all-plates")
         ev["headers"] = api_event["headers"]
         ev["routeKey"] = "GET /api/all-plates"
@@ -202,6 +203,7 @@ def test_all_plates_api_mocked(api_event):
         ev["requestContext"]["http"]["path"] = "/api/all-plates"
         response = lambda_handler(ev, {})
     assert response["statusCode"] == 200
+    assert response["headers"]["Last-Modified"] == "Tue, 14 Nov 2023 22:13:20 GMT"
     body = json.loads(response["body"])
     assert isinstance(body, list)
     assert len(body) > 0
@@ -394,6 +396,7 @@ def test_interrupted_scan_is_taken_over():
         image_key = item["image_key"]
         assert item["plate"] == "ABCD123" and item["state"] is None and "processing" not in item
         assert item["timestamp"] >= now
+        assert item["expires_at"] == retention.expiration(int(key[8:18]))
     finally:
         assert len(delete_usage(key)) == 1
         table.delete_item(Key=job)
@@ -506,6 +509,7 @@ def test_renamed_upload(api_event):
         with fake_gemini({"plate": "001ABC", "state": "MA", "readable": True}, key) as (client, requests):
             carscan.handle_s3_event(event, client)
         assert len(requests) == 1 and base64.b64encode(image) in requests[0]
+        assert json.loads(requests[0])["generationConfig"]["thinkingConfig"]["thinking_level"] == "LOW"
         assert user.encode() not in requests[0]
         usage, = delete_usage(key)
         assert usage["outcome"] == "ok" and usage["estimated_usd"] > 0
@@ -542,11 +546,10 @@ def test_renamed_upload(api_event):
 
 def test_usage_report(api_event, tmp_path):
     """Exercise metering in DynamoDB Local and both authenticated date ranges."""
-    from datetime import datetime, timedelta, timezone  # pylint: disable=import-outside-toplevel
     from decimal import Decimal  # pylint: disable=import-outside-toplevel
     from app import usage  # pylint: disable=import-outside-toplevel
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(usage.EASTERN).replace(hour=12)
     event = _http_event("GET", "/api/usage")
     assert lambda_handler(event, {})["statusCode"] == 401
     event["headers"] = api_event["headers"]
@@ -555,7 +558,7 @@ def test_usage_report(api_event, tmp_path):
     calls = []
     try:
         for days in (0, 29, 30, 200):
-            call = usage.Call(started=now - timedelta(days=days), rates=usage.Rates(),
+            call = usage.Call(started=(now - timedelta(days=days)).astimezone(timezone.utc), rates=usage.Rates(),
                               elapsed_ms=125, response_id="private-id")
             if days:
                 call.outcome = "ok"
@@ -589,9 +592,73 @@ def test_usage_report(api_event, tmp_path):
             table.delete_item(Key={"user_email": usage.PARTITION, "sk": f"call#{call.started.isoformat()}#{call.call_id}"})
 
 
+def test_eastern_usage_boundaries():
+    """Count both repeated fall hours and stop at midnight after the offset change."""
+    from app import usage  # pylint: disable=import-outside-toplevel
+    day = date(2032, 11, 7)
+    times = ["07T03:59", "07T04:00", "07T05:30", "07T06:30", "08T04:59", "08T05:00"]
+    calls = [usage.Call(started=datetime.fromisoformat(f"2032-11-{t}:00Z"), rates=usage.Rates()) for t in times]
+    before = usage.report(table, False, day)
+    try:
+        for call in calls:
+            call.save(table)
+        after = usage.report(table, False, day)
+        assert after.model_dump()["totals"]["calls"] - before.model_dump()["totals"]["calls"] == 5
+        assert after.periods[str(day)].calls - before.periods[str(day)].calls == 4
+    finally:
+        for call in calls:
+            table.delete_item(Key={"user_email": usage.PARTITION, "sk": f"call#{call.started.isoformat()}#{call.call_id}"})
+
+
 def test_catalog_unit_conversion():
     from app.usage import Price  # pylint: disable=import-outside-toplevel
     price = Price.model_validate_json("""{"currencyCode":"USD","rate":{
       "unitInfo":{"unitDescription":"tokens","unitQuantity":{"value":"1000"}},
       "tiers":[{"startAmount":{"value":"0"},"listPrice":{"currencyCode":"USD","nanos":1500000}}]}}""")
     assert price.per_million() == 1.5
+
+
+def test_retention_backfill():
+    leap = int(datetime(2024, 2, 29, 17, 3, tzinfo=timezone.utc).timestamp())
+    assert retention.expiration(leap) == int(datetime(2029, 2, 28, 17, 3, tzinfo=timezone.utc).timestamp())
+    assert table.meta.client.meta.endpoint_url.rstrip("/") == "http://127.0.0.1:18431"
+    db = carscan.dynamodb.create_table(
+        TableName=f"retention-{uuid.uuid4().hex}", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "user_email", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": name, "AttributeType": "S"} for name in ("user_email", "sk")])
+    now = int(time.time())
+    try:
+        keys = [f"job#uploads/{now}123-x.jpg", f"job#manual/{now}", "plates", "job#manual/1000000000", "job#manual/bad"]
+        for key, stamp in zip(keys, [now, now, now, 1000000000, "bad"], strict=True):
+            db.put_item(Item={"user_email": "test", "sk": key, "timestamp": stamp})
+        assert retention.backfill(db) == retention.Counts(eligible=3, expired=1, invalid=1, unrelated=1)
+        assert retention.backfill(db, apply=True).updated == 2
+        assert retention.backfill(db, apply=True).updated == 0
+        rows = db.scan(ConsistentRead=True)["Items"]
+        assert {r["sk"] for r in rows if "expires_at" in r} == set(keys[:2])
+    finally:
+        db.delete()
+
+
+def test_scan_retention_api():
+    user = f"ttl-{uuid.uuid4().hex}@basistech.com"
+    headers = {"Cookie": f"user_session={conftest_module.signed_user_session(user)}"}
+    event = _http_event("POST", "/api/manual", headers)
+    event["body"] = json.dumps({"plate": "ABC123"})
+    data = json.loads(lambda_handler(event, {})["body"])["data"]
+    key = {"user_email": user, "sk": data["sk"]}
+    try:
+        row = table.get_item(Key=key, ConsistentRead=True)["Item"]
+        assert row["expires_at"] == retention.expiration(int(row["timestamp"]))
+        row.update(expires_at=int(time.time()), image_key="uploads/expired.jpg")
+        table.put_item(Item=row)
+        for path, params, expected in [
+            ("history", {"show_all": "1"}, []),
+            ("status", {"job_id": data["sk"][4:]}, {"status": "expired"}),
+            ("image-url", {"key": data["sk"][4:]}, {"error": "Not found"}),
+        ]:
+            event = _http_event("GET", f"/api/{path}", headers)
+            event["queryStringParameters"] = params
+            assert json.loads(lambda_handler(event, {})["body"]) == expected
+    finally:
+        table.delete_item(Key=key)
