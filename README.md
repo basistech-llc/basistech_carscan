@@ -355,6 +355,45 @@ function. Allow outbound HTTPS to Google STS, IAM Credentials and the model API.
 Verify from the actual Lambda role with an approved test image and confirm an
 unrelated role cannot impersonate the service account before rollout.
 
+## Local plate-cropping experiment
+
+On a Mac with the desktop prerequisites, run `make crop-experiment` to process
+`var/uploads` and `var/test-images` locally. The first run uses uv to fetch
+NumPy and ONNX Runtime and downloads the checksum-pinned
+[YOLOv9 tiny 640 plate detector](https://github.com/ankandrew/open-image-models/releases/tag/assets).
+Open `var/crop-experiment/640x480/detection.html` to inspect the full frames and crops.
+Keep that directory private. It contains vehicle photos and may include people.
+No Gemini requests are made by default. Run `make crop-test` for offline tests.
+
+The experiment preserves originals and writes a metadata-free 640 × 480 JPEG
+under `var/crop-experiment/640x480/<source-hash>/full.jpg`. Each photo is
+oriented upright and scaled down to fit, with gray padding where needed.
+Detection, cropping and full-frame Gemini trials all use this saved copy.
+The original high-resolution experiment and its cached responses stay separate.
+
+The detector pads the frame to 640 × 640. A single detection at confidence
+0.60 or higher gets 25% padding per side on the 640 × 480 frame.
+A second candidate at 0.25 or higher, weak detections
+and crops smaller than 48 by 16 pixels use the full frame. Detection timings
+exclude initial decoding and model loading. Identical files count once.
+
+Only with approval for billable transfers to Vertex AI, use
+`make crop-experiment ARGS="--project $GOOGLE_CLOUD_PROJECT --plates all_plates.json"`.
+This sends **all full frames** as controls, including unrelated photos, plus
+accepted crops, each with LOW and HIGH thinking. Omit `--plates` to omit hints.
+Use `--limit N` for a pilot or `--workers 1` for sequential timing (default 4).
+The dashboard in `var/crop-experiment/640x480/comparison.html` compares complete pairs,
+reuses full results on fallback and adds local detection time to crop modes.
+SDK time includes the network. Costs use saved or fallback prices. Calls
+are metered in desktop DynamoDB Local. Successful calls are reused on resume
+for the same project, prompt, model and inputs. Move the experiment directory
+aside before changing preprocessing or running independent replicates.
+
+For optional scoring, supply `var/crop-experiment/labels.json` keyed by photo
+directory ID with values like `{"plate":"001ABC","state":"MA"}`. Leave uncertain
+images unlabeled. Use `--results` with the printed trial directory to rebuild
+the comparison offline. Readable counts alone do not establish accuracy.
+
 ## Scan retention
 
 Manual and photo scans expire five calendar years after entry or upload in UTC.

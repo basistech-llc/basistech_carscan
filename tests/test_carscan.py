@@ -1,7 +1,7 @@
 """Tests for CarScan Lambda functions."""
 
 import base64
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 import json
 import time
@@ -594,7 +594,6 @@ def test_usage_report(api_event, tmp_path):
 
 def test_eastern_usage_boundaries():
     """Count both repeated fall hours and stop at midnight after the offset change."""
-    from datetime import datetime, date  # pylint: disable=import-outside-toplevel
     from app import usage  # pylint: disable=import-outside-toplevel
     day = date(2032, 11, 7)
     times = ["07T03:59", "07T04:00", "07T05:30", "07T06:30", "08T04:59", "08T05:00"]
