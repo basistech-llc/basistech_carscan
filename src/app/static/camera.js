@@ -31,9 +31,15 @@ function stopTimestampOverlay() {
   }
 }
 
+const easternTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', timeZoneName: 'short',
+  month: 'short', day: 'numeric', year: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit'
+});
+
 function updateTimestampOverlay() {
   const el = document.getElementById('timestamp-overlay');
-  if (el) el.textContent = new Date().toLocaleString();
+  if (el) el.textContent = easternTime.format(new Date());
 }
 
 function startTimestampOverlay() {
@@ -215,6 +221,17 @@ async function post_image(image, controller = beginScan()) {
 }
 
 
+function stampCameraFrame(ctx, capturedAt) {
+  const text = easternTime.format(capturedAt);
+  ctx.font = 'bold 16px sans-serif';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'black';
+  ctx.fillStyle = 'yellow';
+  ctx.strokeText(text, 8, FRAME_HEIGHT - 8);
+  ctx.fillText(text, 8, FRAME_HEIGHT - 8);
+}
+
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
   const controller = beginScan();
@@ -225,7 +242,9 @@ async function captureAndScan() {
     return;
   }
   stopTimestampOverlay();
+  const capturedAt = new Date();
   drawScanFrame(canvas, video, w, h);
+  stampCameraFrame(canvas.getContext('2d'), capturedAt);
 
   // Stop video stream and switch to canvas view
   const stream = video.srcObject;
