@@ -335,13 +335,19 @@ On a Mac with the desktop prerequisites, run `make crop-experiment` to process
 `var/uploads` and `var/test-images` locally. The first run uses uv to fetch
 NumPy and ONNX Runtime and downloads the checksum-pinned
 [YOLOv9 tiny 640 plate detector](https://github.com/ankandrew/open-image-models/releases/tag/assets).
-Open `var/crop-experiment/detection.html` to inspect the full frames and crops.
+Open `var/crop-experiment/640x480/detection.html` to inspect the full frames and crops.
 Keep that directory private. It contains vehicle photos and may include people.
 No Gemini requests are made by default. Run `make crop-test` for offline tests.
 
-The detector uses a padded 640-pixel image. A single detection at confidence
-0.60 or higher gets 25% padding per side on the upright image (4096-pixel
-long edge maximum). A second candidate at 0.25 or higher, weak detections
+The experiment preserves originals and writes a metadata-free 640 × 480 JPEG
+under `var/crop-experiment/640x480/<source-hash>/full.jpg`. Each photo is
+oriented upright and scaled down to fit, with gray padding where needed.
+Detection, cropping and full-frame Gemini trials all use this saved copy.
+The original high-resolution experiment and its cached responses stay separate.
+
+The detector pads the frame to 640 × 640. A single detection at confidence
+0.60 or higher gets 25% padding per side on the 640 × 480 frame.
+A second candidate at 0.25 or higher, weak detections
 and crops smaller than 48 by 16 pixels use the full frame. Detection timings
 exclude initial decoding and model loading. Identical files count once.
 
@@ -350,7 +356,7 @@ Only with approval for billable transfers to Vertex AI, use
 This sends **all full frames** as controls, including unrelated photos, plus
 accepted crops, each with LOW and HIGH thinking. Omit `--plates` to omit hints.
 Use `--limit N` for a pilot or `--workers 1` for sequential timing (default 4).
-The dashboard in `var/crop-experiment/comparison.html` compares complete pairs,
+The dashboard in `var/crop-experiment/640x480/comparison.html` compares complete pairs,
 reuses full results on fallback and adds local detection time to crop modes.
 SDK time includes the network. Costs use saved or fallback prices. Calls
 are metered in desktop DynamoDB Local. Successful calls are reused on resume

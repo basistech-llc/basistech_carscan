@@ -20,10 +20,10 @@ def percentile95(values):
     return sorted(values)[ceil(len(values) * .95) - 1]
 
 
-def report(root, photos, trials):
+def report(root, photos, trials, *, label_file=None):
     if not photos:
         raise ValueError("No photos found")
-    label_file = root / "labels.json"
+    label_file = label_file or root / "labels.json"
     labels = TypeAdapter(dict[str, Label]).validate_json(label_file.read_bytes()) if label_file.exists() else {}
     times = [p.detect_ms for p in photos]
     counts = Counter(p.route for p in photos)
@@ -42,7 +42,7 @@ img{width:170px;height:112px;object-fit:contain;background:#eef3f7}tr:hover{back
 section{overflow:auto}small{display:block;color:#486780}h2{margin-top:32px}</style>
 <h1>CarScan · Plate cropping</h1>''', f"<p>{summary}</p>",
             "<p>Detector time includes resizing, inference and crop encoding after decoding. "
-            "Full frames are upright JPEGs capped at 4096 pixels. Click to inspect an input.</p>"]
+            "Full frames are upright 640 × 480 JPEGs. Click to inspect an input.</p>"]
     by_id = {(t.ident, t.variant, t.level): t for t in trials}
     modes = [("full", "HIGH"), ("full", "LOW"), ("crop", "LOW"), ("crop", "HIGH")]
 

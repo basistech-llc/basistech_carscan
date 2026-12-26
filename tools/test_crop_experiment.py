@@ -1,5 +1,5 @@
 # Validate the crop experiment without sending any photos to Google.
-# Exercise inverse letterboxing, clipping, and conservative fallback.
+# Exercise upright input sizing, inverse letterboxing and safe fallback.
 # Capture SDK requests on loopback to verify the thinking levels.
 # Build a small paired report with shared fallback observations.
 # Check both time accounting and exact plate plus jurisdiction scoring.
@@ -12,6 +12,26 @@ from google.oauth2.credentials import Credentials
 from PIL import Image
 
 from tools import crop_experiment as crop
+
+
+def test_experiment_frame(tmp_path):
+    source = tmp_path / "original.jpg"
+    target = tmp_path / "full.jpg"
+    photo = Image.new("RGB", (1600, 1200), "white")
+    photo.paste("red", (0, 0, 200, 1200))
+    photo.paste("blue", (1400, 0, 1600, 1200))
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate clockwise to portrait.
+    photo.save(source, exif=exif)
+    raw = source.read_bytes()
+    crop.save_frame(raw, target)
+    assert source.read_bytes() == raw
+    with Image.open(target) as frame:
+        assert frame.size == (640, 480) and not frame.getexif()
+        assert frame.getpixel((320, 10))[0] > 240 and frame.getpixel((320, 10))[2] < 15
+        assert frame.getpixel((320, 470))[2] > 240 and frame.getpixel((320, 470))[0] < 15
+        assert frame.getpixel((120, 240)) == frame.getpixel((520, 240)) == crop.PAD
+        assert frame.getpixel((150, 240)) == (255, 255, 255)
 
 
 def test_select_box():

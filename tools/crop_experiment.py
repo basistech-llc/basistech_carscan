@@ -1,6 +1,6 @@
 # Compare two Gemini thinking levels with and without local plate detection.
-# Run the pinned ONNX detector on a letterboxed copy and map one safe box
-# back to the upright photo. Ambiguous detections keep the whole photograph.
+# Use the same 640 × 480 JPEG for detection, cropping and full-frame trials.
+# Preserve the whole upright photograph with padding when needed.
 # Randomize paired calls, reusing identical fallback inputs at each level.
 # Save each result privately for resumption and meter calls in DynamoDB Local.
 # This desktop experiment never modifies the source photos or production data.
@@ -25,8 +25,11 @@ from src.app.usage import Call, MODEL as GEMINI_MODEL, Rates
 from tools.crop_report import report
 from tools.gemini_scan import desktop_db, photos, roster
 
-ROOT = Path("var/crop-experiment")
-MODEL = ROOT / "plate.onnx"
+BASE = Path("var/crop-experiment")
+ROOT = BASE / "640x480"
+MODEL = BASE / "plate.onnx"
+FRAME = (640, 480)
+PAD = (114, 114, 114)
 URL = "https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-t-640-license-plates-end2end.onnx"
 DIGEST = "c3c1026ca7d0585dd88084d68182dd897113712fa734ae1557ca70174440c076"
 LEVELS = ("LOW", "HIGH")
@@ -87,21 +90,32 @@ def select_box(rows, width, height):
     return "crop", box
 
 
+def save_frame(raw: bytes, target: Path):
+    """Fit the entire photo without magnifying small inputs or retaining EXIF."""
+    with Image.open(BytesIO(raw)) as source:
+        photo = ImageOps.exif_transpose(source).convert("RGB")
+    photo.thumbnail(FRAME, Image.Resampling.LANCZOS)
+    frame = Image.new("RGB", FRAME, PAD)
+    frame.paste(photo, ((frame.width - photo.width) // 2, (frame.height - photo.height) // 2))
+    frame.save(target, quality=95)
+
+
 def prepare(session, path):
     raw = path.read_bytes()
     ident = sha256(raw).hexdigest()[:20]
     folder = ROOT / ident
     folder.mkdir(exist_ok=True)
     meta = folder / "photo.json"
-    if meta.exists():
-        return Photo.model_validate_json(meta.read_bytes())
-    with Image.open(BytesIO(raw)) as source:
-        image = ImageOps.exif_transpose(source).convert("RGB")
-    image.info.clear()
-    image.thumbnail((4096, 4096))
-    image.save(folder / "full.jpg", quality=95)
+    frame = folder / "full.jpg"
+    if meta.exists() and frame.exists():
+        saved = Photo.model_validate_json(meta.read_bytes())
+        if not saved.box or (folder / "crop.jpg").exists():
+            return saved
+    save_frame(raw, frame)
+    with Image.open(frame) as source:
+        image = source.convert("RGB")
     start = time.perf_counter()
-    padded = ImageOps.pad(image, (640, 640), color=(114, 114, 114))
+    padded = ImageOps.pad(image, (640, 640), color=PAD)
     tensor = np.asarray(padded, dtype=np.float32).transpose(2, 0, 1)[None] / 255
     rows = session.run(None, {"images": tensor})[0]
     route, box = select_box(rows, *image.size)
@@ -173,6 +187,8 @@ def main():
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.results and (not args.results.is_dir() or args.results.resolve().parent != ROOT.resolve()):
+        parser.error(f"--results must be a trial directory under {ROOT}")
     session = detector()
     paths = list(photos([Path("var/uploads"), Path("var/test-images")]))[:args.limit]
     batch = list({p.ident: p for p in (prepare(session, path) for path in paths)}.values())
@@ -184,7 +200,7 @@ def main():
         output = run(batch, args)
     trials = [Trial.model_validate_json(path.read_bytes()) for level in LEVELS
               for path in output.glob(f"*-{level}.json")] if output else []
-    report(ROOT, batch, trials)
+    report(ROOT, batch, trials, label_file=BASE / "labels.json")
 
 
 if __name__ == "__main__":
