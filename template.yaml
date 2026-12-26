@@ -108,6 +108,9 @@ Resources:
         - Version: "2012-10-17"
           Statement:
             - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/carscan-audit-log"
+            - Effect: Allow
               Action: secretsmanager:GetSecretValue
               Resource:
                 - !Ref GoogleClientSecretArn

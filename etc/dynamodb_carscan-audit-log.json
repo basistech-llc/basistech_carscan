@@ -1,0 +1,12 @@
+{
+    "TableName": "carscan-audit-log",
+    "BillingMode": "PAY_PER_REQUEST",
+    "KeySchema": [
+        { "AttributeName": "month", "KeyType": "HASH" },
+        { "AttributeName": "event_id", "KeyType": "RANGE" }
+    ],
+    "AttributeDefinitions": [
+        { "AttributeName": "month", "AttributeType": "S" },
+        { "AttributeName": "event_id", "AttributeType": "S" }
+    ]
+}

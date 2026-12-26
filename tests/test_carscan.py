@@ -17,7 +17,8 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
-from app import carscan, gemini, retention
+from conftest import http_event as _http_event
+from app import audit, carscan, gemini, retention
 from app.carscan import s3_client, table
 from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
@@ -29,31 +30,6 @@ def test_conftest_salts_match_app():
     """Conftest salt constants must match app so test cookies and OIDC state verify."""
     assert conftest_module.COOKIE_SALT == APP_COOKIE_SALT, "conftest.COOKIE_SALT must match app.main.COOKIE_SALT"
     assert conftest_module.OIDC_STATE_SALT == APP_OIDC_SALT, "conftest.OIDC_STATE_SALT must match app.oidc.OIDC_STATE_SALT"
-
-
-def _http_event(method: str, path: str, headers: dict | None = None):
-    """Build HTTP API v2 event for method and path (no pathParameters for explicit routes)."""
-    return {
-        "version": "2.0",
-        "routeKey": f"{method} {path}",
-        "rawPath": path if path.startswith("/") else f"/{path}",
-        "rawQueryString": "",
-        "headers": headers or {},
-        "requestContext": {
-            "routeKey": f"{method} {path}",
-            "http": {
-                "method": method,
-                "path": path if path.startswith("/") else f"/{path}",
-                "protocol": "HTTP/1.1",
-            },
-            "stage": "$default",
-            "requestId": "test-request-id",
-            "timeEpoch": 1428582896000,
-        },
-        "queryStringParameters": None,
-        "pathParameters": None,
-        "isBase64Encoded": False,
-    }
 
 
 def test_get_root_without_cookie_returns_landing():
@@ -202,6 +178,13 @@ def test_all_plates_api_mocked(api_event):
         ev["requestContext"]["http"]["method"] = "GET"
         ev["requestContext"]["http"]["path"] = "/api/all-plates"
         response = lambda_handler(ev, {})
+        search = _http_event("POST", "/api/all-plates", api_event["headers"])
+        term = fake[0]["plate"].lower()
+        search["body"] = json.dumps({"query": term})
+        filtered = lambda_handler(search, {})
+        assert filtered["headers"]["Last-Modified"] == response["headers"]["Last-Modified"]
+        assert json.loads(filtered["body"]) == [row for row in fake if term in row["plate"].lower()
+                                                or term in row["name"].lower()]
     assert response["statusCode"] == 200
     assert response["headers"]["Last-Modified"] == "Tue, 14 Nov 2023 22:13:20 GMT"
     body = json.loads(response["body"])
@@ -538,6 +521,10 @@ def test_renamed_upload(api_event):
         assert lambda_handler(event, {})["statusCode"] == 200
         assert not s3_client.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
         assert "Item" not in table.get_item(Key=job)
+        entries = carscan.dynamodb.Table(audit.TABLE).query(
+            KeyConditionExpression=Key(audit.MONTH).eq(time.strftime("%Y-%m", time.gmtime())))
+        photo, = [row for row in entries["Items"] if row.get("scan_id") == job["sk"] and row["action"] == "photo"]
+        assert photo["actor"] == user and photo["query"] == "001ABC"
     finally:
         table.delete_item(Key=job)
         for path in (key, dest):

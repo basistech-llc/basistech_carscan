@@ -279,14 +279,18 @@ test('All shows the saved refresh time below the filtered roster', async () => {
   const search = tab.querySelector('input');
   const stamp = 'Tue, 14 Nov 2023 22:13:20 GMT';
   const rows = [{ plate: 'ABC123', name: 'Sam' }, { plate: 'XYZ789', name: 'Lee' }];
-  dom.window.fetch = () => new Response(JSON.stringify(rows), { headers: { 'Last-Modified': stamp } });
+  dom.window.fetch = (_, options) => {
+    const { query } = JSON.parse(options.body);
+    assert.equal(query, search.value);
+    return new Response(JSON.stringify(query ? rows.slice(0, 1) : rows), { headers: { 'Last-Modified': stamp } });
+  };
   search.value = 'Sam';
   await dom.window.loadAllPlates();
   const expected = footer.textContent;
   assert.match(expected, /Last updated Nov 14, 2023.*5:13:20 PM EST/);
   assert.strictEqual(tab.querySelectorAll('tbody tr').length, 1);
   search.value = '';
-  dom.window.renderAllPlatesTable();
+  await dom.window.loadAllPlates();
   assert.strictEqual(tab.querySelectorAll('tbody tr').length, 2);
   assert.strictEqual(footer.textContent, expected);
   dom.window.fetch = () => new Response(JSON.stringify(rows), {
@@ -301,3 +305,33 @@ test('All shows the saved refresh time below the filtered roster', async () => {
 });
 
 after(() => dom.window.close());
+
+test('All sends settled searches and ignores stale directory responses', async () => {
+  const { document, Event } = dom.window;
+  const tab = document.createElement('div');
+  tab.id = 'all-tab';
+  tab.innerHTML = '<input id="all-plates-search"><table><tbody id="all-plates-body"></tbody></table>';
+  document.body.append(tab);
+  const input = tab.querySelector('input');
+  const sent = [];
+  let finish;
+  dom.window.fetch = (_, options) => {
+    const { query } = JSON.parse(options.body);
+    sent.push(query);
+    if (!query) return new Promise(resolve => { finish = resolve; });
+    return reply([{plate:'ABC', name:'<Alice>'}]);
+  };
+  document.dispatchEvent(new Event('DOMContentLoaded'));
+  assert.deepEqual(sent, []);
+  dom.window.showTab('all');
+  for (const term of ['A', 'AB']) {
+    input.value = term;
+    input.dispatchEvent(new Event('input'));
+  }
+  await pause(350);
+  assert.deepEqual(sent, ['', 'AB']);
+  finish(await reply([]));
+  await pause(0);
+  assert.equal(tab.querySelector('tbody').textContent, 'ABC<Alice>');
+  tab.remove();
+});

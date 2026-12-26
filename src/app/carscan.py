@@ -31,7 +31,7 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
-from . import brivo, retention, usage
+from . import audit, brivo, retention, usage
 from .plates import parse_plates, plate_number
 
 logger = Logger(child=True)
@@ -266,6 +266,8 @@ def delete_scan() -> Dict[str, Any]:
             content_type="application/json",
             body=json.dumps({"error": "Not found"}),
         )
+    event = audit.Event(action="delete", actor=user, scan_id=sk, outcome="requested")
+    event.write(dynamodb)
     delete_scan_item(os.environ["BUCKET_NAME"], item)
     return {"deleted": True}
 
@@ -293,13 +295,10 @@ def delete_scan_item(bucket, item):
                     s3_client.delete_object(Bucket=bucket, Key=image)
             else:
                 s3_client.delete_object(Bucket=bucket, Key=image)
-        try:
-            table.delete_item(Key=job, ConditionExpression="attribute_not_exists(image_key) OR image_key = :image",
-                              ExpressionAttributeValues={":image": image})
+        if audit.remove_scan(table, job, image):
             return
-        except table.meta.client.exceptions.ConditionalCheckFailedException:
-            # finish_upload moved the image after our read. Delete its new key too.
-            item = table.get_item(Key=job, ConsistentRead=True).get("Item")
+        # finish_upload moved the image after our read. Delete its new key too.
+        item = table.get_item(Key=job, ConsistentRead=True).get("Item")
 
 
 @router.get("/image-url")
@@ -337,17 +336,27 @@ def get_image_presigned_url() -> Dict[str, Any]:
     return {"url": url}
 
 
+@router.post("/all-plates")
 @router.get("/all-plates")
 def get_all_plates_api() -> Response:
-    """Return all plates from the Brivo database as [{plate, name}, ...]. Authenticated."""
+    """Log authenticated directory reads and filter by plate or name."""
     user = router.context.get("user_email")
     if not user:
         raise ValueError("user_email not found in context - authentication failed")
+    body = router.current_event.json_body if router.current_event.http_method == "POST" else {}
+    query = body.get("query", "") if isinstance(body, dict) else None
+    if not isinstance(query, str) or len(query) > 128:
+        return Response(status_code=400, content_type="application/json", body='{"error":"Invalid search"}')
+    term = query.strip().casefold()
     plates, updated = roster_snapshot()
+    rows = [row for row in plates
+            if term in row["plate"].casefold() or term in row["name"].casefold()]
+    audit.Event(action="search" if term else "directory", actor=user, query=query.strip() or None,
+                outcome=f"{len(rows)} results").write(dynamodb)
     headers = {"Cache-Control": "private, no-store"}
     if updated:
         headers["Last-Modified"] = formatdate(updated, usegmt=True)
-    return Response(status_code=200, content_type="application/json", headers=headers, body=json.dumps(plates))
+    return Response(status_code=200, content_type="application/json", headers=headers, body=json.dumps(rows))
 
 
 @router.post("/manual")
@@ -364,8 +373,9 @@ def manual_entry() -> Dict[str, Any]:
         return Response(status_code=400, content_type="application/json",
                         body='{"error":"Invalid plate"}')
 
-    entered = int(time.time())
-    job_id = f"manual/{entered}"
+    stamp = time.time_ns()
+    entered = stamp // 1_000_000_000
+    job_id = f"manual/{stamp}"
 
     u = lookup_result(plate)
 
@@ -378,13 +388,7 @@ def manual_entry() -> Dict[str, Any]:
         retention.TTL: retention.expiration(entered),
         "image_key": "manual",
     }
-    try:
-        table.put_item(Item=item)
-    except Exception:         # pylint: disable=broad-exception-caught
-        region = table.meta.client.meta.region_name
-        logger.info(f"DEBUG: Lambda Region={os.environ.get('AWS_REGION')} | Table Region={region} Name={table.name}")
-        logger.exception("table %s put_item failed",table)
-
+    audit.save_scan(table, item, "manual")
     return {"status": "complete", "data": item}
 
 
@@ -508,9 +512,10 @@ def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
         item["result"] = "Scan failed"
     del item["processing"]
     # The claim time stops a superseded attempt from overwriting its replacement.
-    table.put_item(Item=item, ConditionExpression="processing = :busy AND source_etag = :etag AND #claimed = :claimed",
-                   ExpressionAttributeNames={"#claimed": "timestamp"},
-                   ExpressionAttributeValues={":busy": True, ":etag": etag, ":claimed": claimed})
+    audit.save_scan(table, item, "photo",
+                    ConditionExpression="processing = :busy AND source_etag = :etag AND #claimed = :claimed",
+                    ExpressionAttributeNames={"#claimed": "timestamp"},
+                    ExpressionAttributeValues={":busy": True, ":etag": etag, ":claimed": claimed})
     finish_upload(bucket, key, item)
 
 

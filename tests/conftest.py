@@ -400,3 +400,28 @@ def s3_event():
             "object": {"key": "uploads/12345-test.jpg"},
         },
     }
+
+
+def http_event(method: str, path: str, headers: dict | None = None):
+    """Build HTTP API v2 event for method and path (no pathParameters for explicit routes)."""
+    return {
+        "version": "2.0",
+        "routeKey": f"{method} {path}",
+        "rawPath": path if path.startswith("/") else f"/{path}",
+        "rawQueryString": "",
+        "headers": headers or {},
+        "requestContext": {
+            "routeKey": f"{method} {path}",
+            "http": {
+                "method": method,
+                "path": path if path.startswith("/") else f"/{path}",
+                "protocol": "HTTP/1.1",
+            },
+            "stage": "$default",
+            "requestId": "test-request-id",
+            "timeEpoch": 1428582896000,
+        },
+        "queryStringParameters": None,
+        "pathParameters": None,
+        "isBase64Encoded": False,
+    }
