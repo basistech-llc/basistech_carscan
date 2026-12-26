@@ -132,6 +132,16 @@ gemini-db: bin/DynamoDBLocal.jar
 	@mkdir -p var/gemini-db
 	java -Djava.library.path=bin/DynamoDBLocal_lib -jar bin/DynamoDBLocal.jar -sharedDb -dbPath var/gemini-db -port 18430
 
+# Desktop-only plate detector. GOOGLE_CLOUD_PROJECT selects the billed Vertex project.
+CROP_RUN = $(GEMINI_RUN) --with numpy==2.5.5 --with onnxruntime==1.32.0
+.PHONY: crop-experiment
+crop-experiment:
+	@umask 077; $(CROP_RUN) python -m tools.crop_experiment $(ARGS)
+
+.PHONY: crop-test
+crop-test:
+	@$(CROP_RUN) --with pytest python -m pytest -c /dev/null -p no:cacheprovider -q tools/test_crop_experiment.py
+
 # Preview scan TTLs in Basis AWS. ARGS=--apply fills missing future expirations.
 .PHONY: scan-retention
 scan-retention:
