@@ -232,4 +232,29 @@ test('a rejected deletion reports failure and keeps the photo open', async () =>
   assert.ok(!modal.classList.contains('hidden'));
 });
 
+test('All shows the saved refresh time below the filtered roster', async () => {
+  const { document } = dom.window;
+  const html = readFileSync(join(__dirname, '../src/app/templates/camera.html'), 'utf8');
+  const tab = new dom.window.DOMParser().parseFromString(html, 'text/html').getElementById('all-tab');
+  document.body.appendChild(tab);
+  const footer = tab.querySelector('.all-plates-table-wrapper + #roster-updated');
+  const search = tab.querySelector('input');
+  const stamp = 'Tue, 14 Nov 2023 22:13:20 GMT';
+  const rows = [{ plate: 'ABC123', name: 'Sam' }, { plate: 'XYZ789', name: 'Lee' }];
+  dom.window.fetch = () => new Response(JSON.stringify(rows), { headers: { 'Last-Modified': stamp } });
+  search.value = 'Sam';
+  await dom.window.loadAllPlates();
+  const expected = new Date(stamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  assert.strictEqual(footer.textContent, 'Last updated ' + expected);
+  assert.strictEqual(tab.querySelectorAll('tbody tr').length, 1);
+  search.value = '';
+  dom.window.renderAllPlatesTable();
+  assert.strictEqual(tab.querySelectorAll('tbody tr').length, 2);
+  assert.strictEqual(footer.textContent, 'Last updated ' + expected);
+  dom.window.fetch = () => new Response(JSON.stringify(rows));
+  await dom.window.loadAllPlates();
+  assert.strictEqual(footer.textContent, 'Last update time unavailable');
+  tab.remove();
+});
+
 after(() => dom.window.close());

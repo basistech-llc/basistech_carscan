@@ -481,13 +481,21 @@ async function loadHistory(showAll = false) {
  * Pre-load all plates from API (background, on page load)
  */
 async function loadAllPlates() {
+  const footer = document.getElementById('roster-updated');
+  if (!footer) return;
   try {
     const res = await apiCall('api/all-plates');
-    if (res.status === 401) return;
-    if (res.ok) {
-      allPlatesData = await res.json();
-    }
+    if (!res.ok) throw new Error('Car list unavailable');
+    allPlatesData = await res.json();
+    renderAllPlatesTable();
+    const updated = Date.parse(res.headers.get('Last-Modified'));
+    footer.textContent = Number.isFinite(updated)
+      ? 'Last updated ' + new Date(updated).toLocaleString(undefined, {
+        dateStyle: 'medium', timeStyle: 'short'
+      })
+      : 'Last update time unavailable';
   } catch (e) {
+    footer.textContent = 'Car list unavailable';
     console.error('loadAllPlates failed', e);
   }
 }

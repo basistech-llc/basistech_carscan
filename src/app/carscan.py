@@ -19,6 +19,7 @@ import os
 import time
 from typing import Any, Dict
 from datetime import datetime, timezone
+from email.utils import formatdate
 import json
 import argparse
 from pathlib import Path
@@ -76,11 +77,17 @@ def canonicalize_brivo_plates(obj_array):
     return sorted(out, key=lambda row: row["plate"])
 
 
-def get_all_plates():
+def roster_snapshot() -> tuple[list, int | None]:
+    """Read the displayed plates and their refresh time from the same item."""
     item = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}).get('Item')
     if not item or 'plates' not in item:
-        return []
-    return canonicalize_brivo_plates(item['plates'])
+        return [], None
+    stamp = item.get("timestamp")
+    return canonicalize_brivo_plates(item['plates']), int(stamp) if stamp else None
+
+
+def get_all_plates():
+    return roster_snapshot()[0]
 
 
 def roster_name(plate: str, roster: list) -> str:
@@ -329,12 +336,16 @@ def get_image_presigned_url() -> Dict[str, Any]:
 
 
 @router.get("/all-plates")
-def get_all_plates_api() -> list:
+def get_all_plates_api() -> Response:
     """Return all plates from the Brivo database as [{plate, name}, ...]. Authenticated."""
     user = router.context.get("user_email")
     if not user:
         raise ValueError("user_email not found in context - authentication failed")
-    return get_all_plates()
+    plates, updated = roster_snapshot()
+    headers = {"Cache-Control": "private, no-store"}
+    if updated:
+        headers["Last-Modified"] = formatdate(updated, usegmt=True)
+    return Response(status_code=200, content_type="application/json", headers=headers, body=json.dumps(plates))
 
 
 @router.post("/manual")

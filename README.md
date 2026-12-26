@@ -138,6 +138,9 @@ entries for one Brivo user count once. Distinct user IDs remain ambiguous
 even when names match. Lookup and Gemini hints share the parser. Unlisted
 numbers remain visible without being replaced by a similar registered number.
 
+The bottom of the **All** tab shows the last successful refresh of the displayed
+roster in your device’s local time. Filtering the list preserves that timestamp.
+
 New upload names start with Unix milliseconds and the signed-in uploader's
 sanitized email username. When a plate is read, the app copies the image to
 `uploads/1798200000123-001ABC-simsong.jpg` for example, updates the scan's

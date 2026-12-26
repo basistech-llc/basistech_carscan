@@ -192,7 +192,7 @@ def test_all_plates_api_mocked(api_event):
 
     plates = json.loads(PLATES_FAKE.read_text())
     fake = carscan.canonicalize_brivo_plates(plates)
-    with patch.object(carscan, "get_all_plates", return_value=fake):
+    with patch.object(carscan, "roster_snapshot", return_value=(fake, 1700000000)):
         ev = _http_event("GET", "/api/all-plates")
         ev["headers"] = api_event["headers"]
         ev["routeKey"] = "GET /api/all-plates"
@@ -202,6 +202,7 @@ def test_all_plates_api_mocked(api_event):
         ev["requestContext"]["http"]["path"] = "/api/all-plates"
         response = lambda_handler(ev, {})
     assert response["statusCode"] == 200
+    assert response["headers"]["Last-Modified"] == "Tue, 14 Nov 2023 22:13:20 GMT"
     body = json.loads(response["body"])
     assert isinstance(body, list)
     assert len(body) > 0
