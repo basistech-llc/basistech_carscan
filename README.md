@@ -19,7 +19,10 @@ Keep optional workstation settings in the ignored `.env.local`.
 - `make login-device` starts a new device-code login for use in a browser of your choice.
 - `make logout` requires confirmation because AWS clears cached SSO sessions across profiles.
 
-Run `npm ci` to install the project ESLint and JavaScript tests.
+Use Node.js 24, as in CI, and run `npm ci` to install ESLint and the JavaScript
+test dependencies. Node 26 fails to load the pinned coverage tool's yargs
+dependency. `make jscoverage` runs the tests and checks that the coverage
+report includes `camera.js`.
 Use `AWS_REGION=local make check` for local tests without SSO. This starts
 DynamoDB Local (Java 17+) and MinIO (built with Go) in separate directories
 under `var/`. The Makefile pins `AWS_ENDPOINT_URL_DYNAMODB` and

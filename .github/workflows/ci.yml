@@ -46,19 +46,21 @@ jobs:
         path: .venv
         key: venv-${{ runner.os }}-${{ hashFiles('**/poetry.lock') }}
 
-    - name: Install Python and JavaScript dependencies
+    - name: Install Python dependencies
       run: |
         poetry install
 
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24'
         cache: 'npm'
         cache-dependency-path: 'package-lock.json'
 
-    - name: Install Dependencies
-      run: npm ci
+    - name: Install JavaScript dependencies
+      run: |
+        node --version
+        npm ci
 
     - name: Run full test suite
       run: |

@@ -6,7 +6,8 @@ import { after, test } from 'node:test';
 import assert from 'node:assert';
 import { JSDOM } from 'jsdom';
 import { readFileSync } from 'fs';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { Script } from 'node:vm';
 import { dirname, join } from 'path';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -16,7 +17,7 @@ const __dirname = dirname(__filename);
 const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
-  runScripts: 'dangerously',
+  runScripts: 'outside-only',
   resources: 'usable',
 });
 
@@ -55,14 +56,10 @@ dom.window.navigator.mediaDevices = {
   getUserMedia: () => Promise.reject(new Error('Mocked camera access')),
 };
 
-// Load camera.js and execute it via script tag
+// Give V8 the source URL so c8 attributes the jsdom script to camera.js.
 const cameraJsPath = join(__dirname, '../src/app/static/camera.js');
-const cameraJsCode = readFileSync(cameraJsPath, 'utf-8');
-
-// Create and execute script
-const script = dom.window.document.createElement('script');
-script.textContent = cameraJsCode;
-dom.window.document.body.appendChild(script);
+const script = new Script(readFileSync(cameraJsPath, 'utf8'), { filename: pathToFileURL(cameraJsPath).href });
+script.runInContext(dom.getInternalVMContext());
 
 // Wait a tick for script execution
 await new Promise(resolve => dom.window.setTimeout(resolve, 10));

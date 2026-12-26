@@ -187,8 +187,10 @@ run-local-api:
 eslint:
 	./node_modules/.bin/eslint $(wildcard $(STATIC_DIR)/*.js $(TEMPLATES_DIR)/*.js)
 
+.PHONY: jscoverage
 jscoverage:
-	if [ -d $(STATIC_DIR) ]; then NODE_ENV=test NODE_PATH=$(STATIC_DIR) npm run coverage; NODE_PATH=$(STATIC_DIR) npm test ; fi
+	NODE_ENV=test npm run coverage
+	grep -q '^SF:.*camera.js$$' coverage/lcov.info
 
 instrument-js:
 	@echo "Instrumenting JavaScript files for browser coverage..."
