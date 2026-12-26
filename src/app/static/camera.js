@@ -48,26 +48,77 @@ function startTimestampOverlay() {
   timestampIntervalId = setInterval(updateTimestampOverlay, 1000);
 }
 
-async function initCamera() {
+const CAMERA_BLOCKED = ['NotAllowedError', 'SecurityError'];
+
+/** Prefer the rear camera, then any camera. Do not ask twice when permission is refused. */
+async function openCamera() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { exact: "environment" } } // Force rear camera
-    });
-    console.log("using rear camera");
-    video.srcObject = stream;
-    startTimestampOverlay();
+    return await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: 'environment' } } });
   } catch (err) {
-    console.warn("Rear camera failed, trying default", err);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      video.srcObject = stream;
-      console.log("using default camera");
-      startTimestampOverlay();
-    } catch {
-      alert("Camera access denied.");
-    }
+    if (CAMERA_BLOCKED.includes(err.name)) throw err;
+    console.warn('Rear camera failed, trying default', err);
+    return navigator.mediaDevices.getUserMedia({ video: true });
   }
 }
+
+/** Return null when there is no camera at all, otherwise say what the user can do. */
+function cameraProblem(err) {
+  if (['NotFoundError', 'DevicesNotFoundError', 'OverconstrainedError'].includes(err.name)) return null;
+  if (CAMERA_BLOCKED.includes(err.name)) {
+    return 'Camera permission is blocked. Allow camera access for this site in your browser settings, then reload.';
+  }
+  if (['NotReadableError', 'AbortError'].includes(err.name)) {
+    return 'The camera is busy or not responding. Close other apps that use it, then reload.';
+  }
+  return `The camera could not start (${err.name}). Reload to try again.`;
+}
+
+function showCamera(visible, message = '') {
+  const wrapper = document.querySelector('.camera-wrapper');
+  if (wrapper) wrapper.hidden = !visible;
+  const button = document.getElementById('scan-btn');
+  if (button) button.hidden = !visible;
+  const status = document.getElementById('camera-message');
+  if (status) {
+    status.textContent = message;
+    status.hidden = !message;
+  }
+}
+
+async function initCamera() {
+  // Browsers omit mediaDevices on devices and pages that cannot offer a camera.
+  if (!navigator.mediaDevices?.getUserMedia) return showCamera(false);
+  try {
+    const stream = await openCamera();
+    video.srcObject?.getTracks().forEach(track => track.stop());
+    video.srcObject = stream;
+    showCamera(true);
+    startTimestampOverlay();
+  } catch (err) {
+    console.warn('Camera unavailable', err);
+    stopTimestampOverlay();
+    showCamera(false, cameraProblem(err) ?? '');
+  }
+}
+
+/** Phones may end or silence the camera while CarScan is in the background. */
+function cameraStopped({ muted = false } = {}) {
+  const tracks = video.srcObject?.getVideoTracks() ?? [];
+  return tracks.some(track => track.readyState === 'ended' || (muted && track.muted));
+}
+
+const CAMERA_RESUME_MS = 1000;
+
+/** Reload on return to the foreground, allowing a silenced camera a moment to resume. */
+function checkCameraOnReturn() {
+  if (document.visibilityState !== 'visible') return;
+  if (cameraStopped()) return window.location.reload();
+  setTimeout(() => {
+    if (document.visibilityState === 'visible' && cameraStopped({ muted: true })) window.location.reload();
+  }, CAMERA_RESUME_MS);
+}
+document.addEventListener('visibilitychange', checkCameraOnReturn);
+window.addEventListener('pageshow', event => { if (event.persisted) checkCameraOnReturn(); });
 
 let directoryTimer;
 let directoryRequest = 0;
@@ -237,6 +288,11 @@ function stampCameraFrame(ctx, capturedAt) {
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
   const controller = beginScan();
+  if (cameraStopped()) {
+    showResult("Camera stopped", "Restarting it. Try again when the preview appears.", false);
+    initCamera();
+    return;
+  }
   const w = video.videoWidth;
   const h = video.videoHeight;
   if (!w || !h) {
@@ -302,7 +358,7 @@ function goLive() {
   });
 })();
 
-// Used in HTML: onclick="manualSearch()"
+// Submitted by the Go button or the keyboard's Return key
 async function manualSearch() {
   const text = document.getElementById('manual-plate').value;
   if(!text) return;
@@ -312,6 +368,11 @@ async function manualSearch() {
     const res = await apiCall('api/manual', {
       method: 'POST', signal, body: JSON.stringify({ plate: text })
     });
+    if (res.status === 400) {
+      const { error } = await res.json();
+      if (!signal.aborted) showResult("Invalid plate", error, false);
+      return;
+    }
     if (!res.ok) throw new Error("Manual entry rejected");
     const { data } = await res.json();
     if (!signal.aborted) showPlate(data);
@@ -401,14 +462,23 @@ function formatResultDisplay(result) {
 async function showImageModal(imageKey) {
   if (imageKey === 'manual') return;
   const sk = `job#${imageKey}`;
-  const res = await apiCall(`api/image-url?key=${encodeURIComponent(imageKey)}`);
-  if (!res.ok) return;
-  const { url } = await res.json();
   const modal = document.getElementById('image-modal');
   const img = document.getElementById('image-modal-img');
+  const missing = document.getElementById('image-modal-missing');
   const deleteBtn = document.getElementById('image-modal-delete-btn');
-  if (!modal || !img) return;
-  img.src = url;
+  if (!modal || !img || !missing) return;
+  const showPhoto = available => { img.hidden = !available; missing.hidden = available; };
+  try {
+    const res = await apiCall(`api/image-url?key=${encodeURIComponent(imageKey)}`);
+    if (!res.ok) throw new Error('Photo unavailable');
+    const { url } = await res.json();
+    // S3 removes photos after a year, before their history expires.
+    img.onerror = () => showPhoto(false);
+    showPhoto(true);
+    img.src = url;
+  } catch {
+    showPhoto(false);
+  }
   if (deleteBtn) {
     deleteBtn.onclick = (e) => { e.stopPropagation(); deleteScan(sk, true); };
   }
@@ -434,10 +504,6 @@ async function deleteScan(sk, fromModal = false) {
   }
   if (fromModal) closeImageModal();
   loadHistory(historyShowAll);
-}
-
-function showSaveNotImplemented() {
-  alert('Save is not currently implemented');
 }
 
 /**
@@ -534,49 +600,39 @@ function escapeHtml(s) {
   return div.innerHTML;
 }
 
-const SWIPE_THRESHOLD = 50;
 const DELETE_BUTTON_WIDTH = 64;
 
+/** Swipe left to reveal Delete. A row never moves right of its resting place. */
 function setupSwipeHandlers(listEl) {
   if (!listEl) return;
   listEl.querySelectorAll('.history-item-swipe').forEach((swipeEl) => {
     const content = swipeEl.querySelector('.history-item-content');
     if (!content) return;
     let startX = 0;
-    let currentX = 0;
+    let offset = null;
 
     const onStart = (e) => {
       startX = (e.touches ? e.touches[0] : e).clientX;
-      currentX = 0;
+      offset = null;
     };
     const onMove = (e) => {
       const x = (e.touches ? e.touches[0] : e).clientX;
       const delta = x - startX;
-      const revealed = content.classList.contains('swipe-reveal');
-      const base = revealed ? -DELETE_BUTTON_WIDTH : 0;
-      currentX = Math.max(-DELETE_BUTTON_WIDTH, Math.min(DELETE_BUTTON_WIDTH, base + delta));
-      content.style.transform = `translateX(${currentX}px)`;
+      const base = content.classList.contains('swipe-reveal') ? -DELETE_BUTTON_WIDTH : 0;
+      offset = Math.max(-DELETE_BUTTON_WIDTH, Math.min(0, base + delta));
+      content.style.transform = `translateX(${offset}px)`;
     };
     const onEnd = () => {
-      const revealed = content.classList.contains('swipe-reveal');
-      if (currentX < -SWIPE_THRESHOLD) {
-        content.classList.add('swipe-reveal');
-        content.style.transform = `translateX(-${DELETE_BUTTON_WIDTH}px)`;
-      } else if (currentX > SWIPE_THRESHOLD && revealed) {
-        content.classList.remove('swipe-reveal');
-        content.style.transform = '';
-      } else if (currentX > SWIPE_THRESHOLD && !revealed) {
-        content.style.transform = '';
-        showSaveNotImplemented();
-      } else {
-        content.style.transform = revealed ? `translateX(-${DELETE_BUTTON_WIDTH}px)` : '';
-      }
-      currentX = 0;
+      if (offset === null) return;
+      content.classList.toggle('swipe-reveal', offset < -DELETE_BUTTON_WIDTH / 2);
+      content.style.transform = '';
+      offset = null;
     };
 
     content.addEventListener('touchstart', onStart, { passive: true });
     content.addEventListener('touchmove', onMove, { passive: true });
     content.addEventListener('touchend', onEnd);
+    content.addEventListener('touchcancel', onEnd);
     content.addEventListener('mousedown', onStart);
     content.addEventListener('mousemove', (e) => { if (e.buttons) onMove(e); });
     content.addEventListener('mouseup', onEnd);
@@ -585,9 +641,13 @@ function setupSwipeHandlers(listEl) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  const manualBtn = document.getElementById('manual-plate-button');
-  if (manualBtn) {
-    manualBtn.addEventListener('click', manualSearch);
+  const manualForm = document.getElementById('manual-form');
+  if (manualForm) {
+    manualForm.addEventListener('submit', event => {
+      event.preventDefault();
+      document.getElementById('manual-plate').blur(); // Hide the phone keyboard to show the result.
+      manualSearch();
+    });
   }
   const searchInput = document.getElementById('all-plates-search');
   if (searchInput) {

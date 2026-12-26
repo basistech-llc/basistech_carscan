@@ -139,6 +139,8 @@ The check reads at most one user without displaying details or refreshing
 the roster. A failed grant stops the check. If the users API returns 401,
 the client obtains a fresh token and retries up to twice. Connection errors,
 timeouts, HTTP 429 and temporary 5xx responses are also retried up to twice.
+The sign-in itself is retried after 5, 10, 30 and 60 seconds during an outage,
+so a check can take a few minutes to fail. Rejected credentials fail at once.
 
 ## Refresh both rosters
 
@@ -165,6 +167,8 @@ and page count without printing credentials, names or plate numbers.
    Auto 2 registration fields retain the same owner ID. Expect several minutes
    for a large directory. The CLI prints progress every ten users. An error,
    a count mismatch or an empty roster stops the refresh before either write.
+   So does losing more than half of the cars in the AWS roster. If Brivo is
+   correct, run `make brivo-refresh ARGS=--accept-smaller`.
 3. Write and verify the roster in DynamoDB Local on port 18430, then replace
    the private `all_plates.json` export.
 4. Write and verify the same roster in the Basis `cala-garage-scans` table.
@@ -197,7 +201,9 @@ delivery from resubmitting the same upload. If an attempt dies, a redelivery
 after 60 seconds takes over the job and sends the photo again. Failed scans and unreadable
 photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
-A failed or empty refresh leaves the saved roster intact. A unique exact match
+A failed or empty refresh leaves the saved roster intact, as does one that
+loses more than half of the cars. A red banner appears when the roster is more
+than three days old. A unique exact match
 after normalizing case, spaces and hyphens identifies an owner. Repeated
 entries for one Brivo user count once. Distinct user IDs remain ambiguous
 even when names match. Lookup and Gemini hints share the parser. Unlisted

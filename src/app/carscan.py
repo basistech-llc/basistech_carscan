@@ -19,6 +19,7 @@ import os
 import time
 from typing import Any, Dict
 from datetime import datetime
+import functools
 from email.utils import formatdate
 import json
 import argparse
@@ -32,7 +33,8 @@ from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
 from . import audit, brivo, retention, usage
-from .plates import parse_plates, plate_number
+from .plates import (RosterError, car_count, clean_text, parse_plates, plate_number,
+                     require_similar_size, typed_plate)
 
 logger = Logger(child=True)
 router = Router()                  # pylint: disable=not-callable
@@ -43,6 +45,12 @@ table     = dynamodb.Table(os.getenv("TABLE_NAME","cala-garage-scans"))
 
 # A scan still processing after this long is reported as timed out and may be retried.
 SCAN_TIMEOUT_SECONDS = 60
+# Three Gemini retries, one second apart, must all end before the claim above expires.
+GEMINI_RETRIES = 3
+GEMINI_RETRY_DELAY = 1
+GEMINI_CALL_SECONDS = 35
+GEMINI_TOTAL_SECONDS = 50
+ROSTER_STALE_SECONDS = 3 * 24 * 3600
 
 ################################################################
 # Datbase Routines
@@ -52,7 +60,9 @@ def save_all_plates(verbose=False,store_file:Path|None = None):
     """
     plates = brivo.dump_all_plates(verbose=verbose)
     if not canonicalize_brivo_plates(plates):
-        raise RuntimeError("Empty Brivo refresh; keeping previous roster")
+        raise RosterError("Empty Brivo refresh; keeping previous roster")
+    previous = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}, ConsistentRead=True).get('Item', {})
+    require_similar_size(car_count(previous.get('plates', [])), car_count(plates))
     if store_file is not None:
         store_file.write_text(json.dumps(plates,indent=4,default=str))
     table.put_item(Item={'user_email':'plates',
@@ -62,18 +72,23 @@ def save_all_plates(verbose=False,store_file:Path|None = None):
 
 
 def canonicalize_brivo_plates(obj_array):
-    """Keep one row per plate and owner without exposing IDs to the browser."""
+    """Keep one row per plate and owner without exposing IDs to the browser.
+    Repair missing or mistyped fields, and ignore rows that are not records."""
     out = []
     seen = set()
     for index, obj in enumerate(obj_array):
-        numbers, _ = parse_plates(obj.get("plate") or "")
+        if not isinstance(obj, dict):
+            continue
+        numbers, _ = parse_plates(clean_text(obj.get("plate")))
+        names = (clean_text(obj.get("firstName")), clean_text(obj.get("lastName")))
+        name = " ".join(filter(None, names)) or "Name missing"
         owner = obj.get("id")
         for number in numbers:
             # Treat separate legacy records without IDs as distinct people.
             key = (number, str(owner) if owner is not None else index)
             if key not in seen:
                 seen.add(key)
-                out.append({"plate": number, "name": obj["firstName"] + " " + obj["lastName"]})
+                out.append({"plate": number, "name": name})
     return sorted(out, key=lambda row: row["plate"])
 
 
@@ -84,6 +99,23 @@ def roster_snapshot() -> tuple[list, int | None]:
         return [], None
     stamp = item.get("timestamp")
     return canonicalize_brivo_plates(item['plates']), int(stamp) if stamp else None
+
+
+def roster_warning() -> str | None:
+    """Describe a roster that is missing or over three days old, for the page banner."""
+    try:
+        item = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}, ProjectionExpression="#ts",
+                              ExpressionAttributeNames={"#ts": "timestamp"}).get("Item", {})
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Roster age unavailable (%s)", type(exc).__name__)
+        return "The roster is not available."
+    stamp = int(item.get("timestamp") or 0)
+    if not stamp:
+        return "The roster is not available."
+    if time.time() - stamp <= ROSTER_STALE_SECONDS:
+        return None
+    updated = datetime.fromtimestamp(stamp, usage.EASTERN)
+    return f"The roster is not being updated. Last updated {updated:%B} {updated.day}, {updated.year}."
 
 
 def get_all_plates():
@@ -125,7 +157,7 @@ def refresh_carscan():
         save_all_plates()
         roster_ok = True
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.error("Roster refresh failed (%s)", type(exc).__name__)
+        logger.error("Roster refresh failed (%s)", exc if isinstance(exc, RosterError) else type(exc).__name__)
     return {"prices": prices_ok, "roster": roster_ok}
 
 
@@ -366,12 +398,15 @@ def manual_entry() -> Dict[str, Any]:
     if not user:
         # If context not set, this is an error
         raise ValueError("user_email not found in context - authentication failed")
-    body = router.current_event.json_body
+    try:
+        body = router.current_event.json_body
+    except ValueError:  # Includes malformed JSON, Base64 and UTF-8.
+        body = None
 
-    plate = plate_number(body.get("plate", ""))
-    if not re.fullmatch("[A-Z0-9]{1,10}", plate):
+    plate = typed_plate(body.get("plate")) if isinstance(body, dict) else ""
+    if not 1 <= len(plate) <= 10:
         return Response(status_code=400, content_type="application/json",
-                        body='{"error":"Invalid plate"}')
+                        body='{"error":"Enter 1 to 10 letters and numbers"}')
 
     stamp = time.time_ns()
     entered = stamp // 1_000_000_000
@@ -409,6 +444,30 @@ def save_call(call):
         logger.error("Usage record %s not saved (%s)", call.call_id, type(exc).__name__)
 
 
+def read_plate(recognize, rates):
+    """Retry brief Gemini failures within the scan's time limit, metering every attempt."""
+    deadline = time.monotonic() + GEMINI_TOTAL_SECONDS
+    for attempt in range(GEMINI_RETRIES + 1):
+        call = usage.Call(rates=rates)
+        remaining = deadline - time.monotonic()
+        try:
+            reading = recognize(call, timeout=int(min(GEMINI_CALL_SECONDS, remaining) * 1000))
+            call.outcome = "ok"
+            return reading
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            call.outcome = type(exc).__name__
+            code = getattr(exc, "code", None)
+            logger.warning("Gemini attempt %s failed (%s %s)", attempt + 1, call.outcome, code)
+            permanent = isinstance(code, int) and 400 <= code < 500 and code not in (408, 429)
+            out_of_time = deadline - time.monotonic() <= GEMINI_RETRY_DELAY + 1
+            if permanent or out_of_time or attempt == GEMINI_RETRIES:
+                raise
+        finally:
+            save_call(call)
+        time.sleep(GEMINI_RETRY_DELAY)
+    raise RuntimeError("Gemini retries exhausted")
+
+
 def scan_upload(photo, item, client=None):
     """Send just the JPEG and optional plate hints. Keep model errors distinct."""
     from . import gemini  # pylint: disable=import-outside-toplevel
@@ -416,17 +475,10 @@ def scan_upload(photo, item, client=None):
     hints = [gemini.Hint(plate=row["plate"]) for row in roster]
     prompt = gemini.prompt_for(hints)
     rates = scan_rates()
-    session = nullcontext(client) if client is not None else gemini.client_for(os.environ["GOOGLE_CLOUD_PROJECT"], 35000)
+    session = nullcontext(client) if client is not None else gemini.client_for(
+        os.environ["GOOGLE_CLOUD_PROJECT"], GEMINI_CALL_SECONDS * 1000)
     with session as model:
-        call = usage.Call(rates=rates)
-        try:
-            reading = gemini.recognize(model, photo, prompt, call)
-            call.outcome = "ok"
-        except Exception as exc:
-            call.outcome = type(exc).__name__
-            raise
-        finally:
-            save_call(call)
+        reading = read_plate(functools.partial(gemini.recognize, model, photo, prompt), rates)
     item.update(plate=reading.plate, state=reading.state, result="Unreadable")
     if reading.plate:
         item["result"] = roster_name(reading.plate, roster) if roster else "Roster unavailable"

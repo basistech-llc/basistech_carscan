@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="static/style.css">
 </head>
 <body>
+    {% if roster_warning %}<div class="roster-warning" role="alert">{{ roster_warning }}</div>{% endif %}
     <div class="app-container">
         <div class="tabs">
             <button onclick="showTab('scan')" class="active">Scanner</button>
@@ -22,6 +23,7 @@
                 <div id="timestamp-overlay" class="timestamp-overlay"></div>
                 <canvas id="canvas" style="display:none;"></canvas>
             </div>
+            <p id="camera-message" class="camera-message" role="status" hidden></p>
             <div class="scan-upload-bar">
                 <button type="button" class="scan-btn" id="scan-btn" onclick="captureAndScan()" title="OCR scan">
                     <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
@@ -34,10 +36,11 @@
             <input type="file" id="library-input" accept="image/*" style="display:none;">
 
             <div class="controls">
-                <div class="input-group">
-                    <input type="text" id="manual-plate" placeholder="Manual Entry...">
-                    <button class="btn-secondary" id="manual-plate-button">Go</button>
-                </div>
+                <form class="input-group" id="manual-form">
+                    <input type="text" id="manual-plate" placeholder="Manual Entry..." aria-label="License plate"
+                           autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go">
+                    <button type="submit" class="btn-secondary" id="manual-plate-button">Go</button>
+                </form>
 
                 <div id="result-display" class="result-box hidden">
                     <h2 id="result-name"></h2>
@@ -69,16 +72,18 @@
                     <div>Estimated cost<strong id="usage-cost"></strong></div>
                 </div>
                 <p id="usage-note"></p>
+                <div class="table-scroll" tabindex="0" role="region" aria-label="Usage by period">
                 <table aria-label="Usage by period">
                     <thead><tr><th id="usage-unit">Day</th><th>Calls</th><th>Seconds</th><th>Est. USD</th></tr></thead>
                     <tbody id="usage-rows"></tbody>
                 </table>
+                </div>
             </div>
         </section>
 
         <div id="all-tab" class="tab-content">
             <input type="text" id="all-plates-search" placeholder="Search plates or names..." class="all-plates-search">
-            <div class="all-plates-table-wrapper">
+            <div class="all-plates-table-wrapper" tabindex="0" role="region" aria-label="Registered cars">
                 <table class="all-plates-table">
                     <thead>
                         <tr>
@@ -99,6 +104,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
             </button>
             <img id="image-modal-img" alt="Scan photo" />
+            <p id="image-modal-missing" class="image-modal-missing" role="status" hidden>Not available</p>
         </div>
     </div>
     <footer class="user-footer">

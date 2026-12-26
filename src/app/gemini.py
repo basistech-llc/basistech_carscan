@@ -78,10 +78,14 @@ def client_for(project: str, timeout: int) -> genai.Client:
                             retry_options=types.HttpRetryOptions(attempts=1)))
 
 
-def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, thinking: str | None = None) -> Reading:
+# pylint: disable=too-many-arguments
+def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, thinking: str | None = None,
+              timeout: int | None = None) -> Reading:
     config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=Reading,
                                          thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
                                          automatic_continuation=False)
+    if timeout:
+        config.http_options = types.HttpOptions(timeout=timeout)
     if thinking:
         config.thinking_config = types.ThinkingConfig(thinking_level=types.ThinkingLevel(thinking))
     contents = [prompt, types.Part.from_bytes(data=photo, mime_type="image/jpeg")]

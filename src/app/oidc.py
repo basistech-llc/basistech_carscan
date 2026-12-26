@@ -112,7 +112,7 @@ def _state_serializer(secret_key: str) -> URLSafeTimedSerializer:
 
 def load_openid_config(discovery_url: str, *, client_id: str, redirect_uri: str) -> dict:
     """Fetch the contents of the discovery URL and create the openid config"""
-    r = requests.get(discovery_url, timeout=10)
+    r = requests.get(discovery_url, timeout=5)
     r.raise_for_status()
     d = r.json()
     return {

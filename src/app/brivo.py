@@ -20,10 +20,13 @@ import boto3
 import requests
 from pydantic import BaseModel, ConfigDict, Field
 
+from .plates import clean_text
+
 SECRET_PATH = Path(__file__).parent.parent.parent / "secrets" / "brivo_combined_secrets.json"
 DEFAULT_TIMEOUT = 5
 MAX_ATTEMPTS = 3
 MAX_RETRY_DELAY = 10
+LOGIN_DELAYS = (5, 10, 30, 60)  # Seconds before each login retry. Then give up.
 TRANSIENT_STATUS = (429, 500, 502, 503, 504)
 API_KEY_FIELD = "API_KEY"
 API_KEY_HEADER = "api-key"
@@ -119,10 +122,20 @@ class BrivoClient:
         self.session = requests.Session()
 
     def _login(self):
-        token = get_token(self.credentials)[ACCESS_TOKEN]
-        if not token:
-            raise ValueError("Empty access token")
-        return token
+        """Back off through an outage. Rejected credentials fail at once to avoid a lockout."""
+        for delay in (*LOGIN_DELAYS, None):
+            try:
+                token = get_token(self.credentials)[ACCESS_TOKEN]
+                if not token:
+                    raise ValueError("Empty access token")
+                return token
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+                rejected = exc.response is not None and exc.response.status_code not in TRANSIENT_STATUS
+                if delay is None or rejected:
+                    raise
+                logger.warning("Brivo login failed (%s). Retrying in %s seconds", type(exc).__name__, delay)
+                time.sleep(delay)
+        raise RuntimeError("Brivo login failed")
 
     def get(self, endpoint, params):
         """Renew a rejected token and ride out brief failures, so one bad reply cannot end a refresh."""
@@ -158,13 +171,20 @@ class BrivoClient:
         return users, page.get(COUNT)
 
     def load_registrations(self, user):
-        """Read both vehicle slots for one roster user or audit target."""
-        detail = self.get(f"{USERS}/{user['id']}", {EXPAND: CUSTOM_FIELDS}).json()
-        if str(detail["id"]) != str(user["id"]):
-            raise ValueError("Brivo user detail ID mismatch")
-        for field in detail[CUSTOM_FIELDS] or []:
-            if field["fieldName"] in PLATE_FIELDS:
+        """Read both vehicle slots for one roster user. Return False for an unusable record."""
+        try:
+            detail = self.get(f"{USERS}/{user['id']}", {EXPAND: CUSTOM_FIELDS}).json()
+        except requests.HTTPError as exc:
+            if exc.response.status_code == 404:
+                return False  # Deleted since the page was read.
+            raise
+        if not isinstance(detail, dict) or str(detail.get("id")) != str(user["id"]):
+            return False
+        fields = detail.get(CUSTOM_FIELDS)
+        for field in fields if isinstance(fields, list) else []:
+            if isinstance(field, dict) and field.get("fieldName") in PLATE_FIELDS:
                 user[field["fieldName"]] = field.get("value")
+        return True
 
 
 def authenticated_request(method, endpoint, params=None):
@@ -213,7 +233,10 @@ def get_all_users(pageSize=100, expand=False, *, credentials=None, progress=None
                         progress(f"Fetching custom fields for user {index} of {target}")
                     # Avoid bursts of individual requests to the Brivo gateway.
                     time.sleep(0.25)
-                    client.load_registrations(user)
+                    if (not isinstance(user, dict) or user.get("id") is None
+                            or not client.load_registrations(user)):
+                        logger.warning("Ignoring unusable Brivo record %s of the directory", index)
+                        continue
                 yield user
             offset = end
             if offset == total:
@@ -284,10 +307,10 @@ def brivo_lookup(plate: str) -> str:
 def plate_entries(user):
     """Parse the two Brivo registration slots independently downstream."""
     for field in PLATE_FIELDS:
-        plate = (user.get(field) or "").strip()
+        plate = clean_text(user.get(field))
         if plate:
-            yield {"id": user["id"], "firstName": user["firstName"],
-                   "lastName": user["lastName"], "plate": plate}
+            yield {"id": user.get("id"), "firstName": clean_text(user.get("firstName")),
+                   "lastName": clean_text(user.get("lastName")), "plate": plate}
 
 
 def dump_all_plates(verbose=False, *, credentials=None, progress=None):

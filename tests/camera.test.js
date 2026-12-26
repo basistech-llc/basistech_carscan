@@ -4,7 +4,7 @@
 
 import { after, test } from 'node:test';
 import assert from 'node:assert';
-import { JSDOM } from 'jsdom';
+import { JSDOM, VirtualConsole } from 'jsdom';
 import { readFileSync } from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { Script } from 'node:vm';
@@ -334,4 +334,145 @@ test('All sends settled searches and ignores stale directory responses', async (
   await pause(0);
   assert.equal(tab.querySelector('tbody').textContent, 'ABC<Alice>');
   tab.remove();
+});
+
+/** Load the real page. Count reloads, which jsdom reports as unimplemented navigation. */
+async function openPage({ camera, fetch = () => reply([]) } = {}) {
+  const html = readFileSync(join(__dirname, '../src/app/templates/camera.html'), 'utf8')
+    .replace(/\{%.*?%\}/g, '').replace(/<script.*<\/script>/, '');
+  const virtualConsole = new VirtualConsole();
+  const page = { reloads: 0, asked: [], alerts: [] };
+  virtualConsole.on('jsdomError', err => { if (/navigation/.test(err.message)) page.reloads++; });
+  const { window } = page.dom = new JSDOM(html, {
+    url: 'http://localhost/', pretendToBeVisual: true, runScripts: 'outside-only', virtualConsole
+  });
+  window.fetch = fetch;
+  window.alert = text => page.alerts.push(text);
+  if (camera) {
+    window.navigator.mediaDevices = { getUserMedia: request => { page.asked.push(request); return camera(); } };
+  }
+  script.runInContext(page.dom.getInternalVMContext());
+  await pause(20);
+  page.get = id => window.document.getElementById(id);
+  return page;
+}
+
+const refuse = name => () => Promise.reject(Object.assign(new Error(name), { name }));
+const track = () => ({ readyState: 'live', muted: false, stop() { this.readyState = 'ended'; } });
+const streamOf = item => ({ getTracks: () => [item], getVideoTracks: () => [item] });
+
+for (const [name, message, requests] of [
+  ['NotAllowedError', /permission is blocked/, 1],
+  ['NotReadableError', /busy or not responding/, 2],
+  ['TypeError', /could not start \(TypeError\)/, 2],
+  ['NotFoundError', null, 2],
+  [null, null, 0],
+]) {
+  test(`camera failure ${name ?? 'without camera support'} is explained in the page`, async () => {
+    const page = await openPage({ camera: name && refuse(name) });
+    assert.equal(page.get('scan-btn').hidden, true);
+    assert.equal(page.dom.window.document.querySelector('.camera-wrapper').hidden, true);
+    assert.equal(page.get('camera-message').hidden, message === null);
+    if (message) assert.match(page.get('camera-message').textContent, message);
+    assert.deepEqual([page.asked.length, page.alerts.length], [requests, 0]);
+    page.dom.window.close();
+  });
+}
+
+test('a camera that ended in the background reloads only on return', async () => {
+  const item = track();
+  const page = await openPage({ camera: async () => streamOf(item) });
+  const { document, Event } = page.dom.window;
+  let state = 'visible';
+  Object.defineProperty(document, 'visibilityState', { get: () => state });
+  const change = next => { state = next; document.dispatchEvent(new Event('visibilitychange')); };
+  assert.equal(page.get('scan-btn').hidden, false);
+  change('visible');
+  await pause(1100);
+  assert.equal(page.reloads, 0);
+  change('hidden');
+  item.readyState = 'ended';
+  await pause(20);
+  assert.equal(page.reloads, 0);
+  change('visible');
+  assert.equal(page.reloads, 1);
+  Object.assign(item, { readyState: 'live', muted: true });
+  change('visible');
+  assert.equal(page.reloads, 1);
+  await pause(1100);
+  assert.equal(page.reloads, 2);
+  page.dom.window.close();
+});
+
+test('an ended camera is restarted instead of scanning its last frame', async () => {
+  const items = [];
+  const sent = [];
+  const page = await openPage({
+    camera: async () => { items.push(track()); return streamOf(items.at(-1)); },
+    fetch: url => { sent.push(url); return reply({}); }
+  });
+  items[0].readyState = 'ended';
+  await page.dom.window.captureAndScan();
+  await pause(20); // Let the replacement camera open before the page closes.
+  assert.equal(page.get('result-name').innerText, 'Camera stopped');
+  assert.deepEqual([sent.length, items.length], [0, 2]);
+  page.dom.window.close();
+});
+
+test('Return submits a manual plate and a rejected plate shows the reason', async () => {
+  const sent = [];
+  let status = 200;
+  const page = await openPage({ fetch: (_, options) => {
+    sent.push(JSON.parse(options.body).plate);
+    return reply(status === 200 ? { data: { plate: 'TST001', result: 'Pat Doe' } } : { error: 'Enter letters' }, status);
+  } });
+  const field = page.get('manual-plate');
+  for (const [name, value] of [['autocorrect', 'off'], ['autocomplete', 'off'], ['spellcheck', 'false']]) {
+    assert.equal(field.getAttribute(name), value);
+  }
+  field.value = 'tst 001';
+  page.get('manual-form').requestSubmit(); // Browsers run this for Return in the form's only text field.
+  await pause(20);
+  assert.equal(page.get('result-name').innerText, 'TST001');
+  status = 400;
+  page.get('manual-form').requestSubmit();
+  await pause(20);
+  assert.deepEqual([page.get('result-name').innerText, page.get('result-details').innerText], ['Invalid plate', 'Enter letters']);
+  assert.deepEqual([sent, page.reloads], [['tst 001', 'tst 001'], 0]);
+  page.dom.window.close();
+});
+
+test('a missing photo reads Not available', async () => {
+  let status = 404;
+  const page = await openPage({ fetch: () => reply({ url: 'http://localhost/gone.jpg' }, status) });
+  const [img, missing] = [page.get('image-modal-img'), page.get('image-modal-missing')];
+  await page.dom.window.showImageModal('uploads/1-x.jpg');
+  assert.deepEqual([missing.hidden, img.hidden, missing.textContent], [false, true, 'Not available']);
+  assert.ok(!page.get('image-modal').classList.contains('hidden'));
+  status = 200;
+  await page.dom.window.showImageModal('uploads/1-x.jpg');
+  assert.deepEqual([missing.hidden, img.hidden], [true, false]);
+  img.dispatchEvent(new page.dom.window.Event('error'));
+  assert.deepEqual([missing.hidden, img.hidden], [false, true]);
+  page.dom.window.close();
+});
+
+test('history rows open to the left only and settle when a swipe is interrupted', async () => {
+  const row = { sk: 'job#manual/1', image_key: 'manual', timestamp: 1, result_display: 'Pat', plate_display: 'TST001' };
+  const page = await openPage({ fetch: () => reply([row]) });
+  await page.dom.window.loadHistory();
+  const content = page.dom.window.document.querySelector('.history-item-content');
+  const swipe = (distance, end = 'touchend') => {
+    for (const [type, x] of [['touchstart', 200], ['touchmove', 200 + distance], [end, null]]) {
+      const event = new page.dom.window.Event(type);
+      if (x !== null) event.touches = [{ clientX: x }];
+      content.dispatchEvent(event);
+      if (type === 'touchmove') assert.ok(parseFloat(content.style.transform.slice(11)) <= 0);
+    }
+    assert.equal(content.style.transform, '');
+    return content.classList.contains('swipe-reveal');
+  };
+  assert.deepEqual([swipe(100), swipe(-20, 'touchcancel'), swipe(-60), swipe(60)], [false, false, true, false]);
+  assert.deepEqual(page.alerts, []);
+  page.dom.window.close();
 });
