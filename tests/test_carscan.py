@@ -1,6 +1,7 @@
 """Tests for CarScan Lambda functions."""
 
 import base64
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 import json
 import time
@@ -16,7 +17,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
-from app import carscan, gemini
+from app import carscan, gemini, retention
 from app.carscan import s3_client, table
 from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
@@ -394,6 +395,7 @@ def test_interrupted_scan_is_taken_over():
         image_key = item["image_key"]
         assert item["plate"] == "ABCD123" and item["state"] is None and "processing" not in item
         assert item["timestamp"] >= now
+        assert item["expires_at"] == retention.expiration(int(key[8:18]))
     finally:
         assert len(delete_usage(key)) == 1
         table.delete_item(Key=job)
@@ -542,7 +544,6 @@ def test_renamed_upload(api_event):
 
 def test_usage_report(api_event, tmp_path):
     """Exercise metering in DynamoDB Local and both authenticated date ranges."""
-    from datetime import datetime, timedelta, timezone  # pylint: disable=import-outside-toplevel
     from decimal import Decimal  # pylint: disable=import-outside-toplevel
     from app import usage  # pylint: disable=import-outside-toplevel
 
@@ -595,3 +596,49 @@ def test_catalog_unit_conversion():
       "unitInfo":{"unitDescription":"tokens","unitQuantity":{"value":"1000"}},
       "tiers":[{"startAmount":{"value":"0"},"listPrice":{"currencyCode":"USD","nanos":1500000}}]}}""")
     assert price.per_million() == 1.5
+
+
+def test_retention_backfill():
+    leap = int(datetime(2024, 2, 29, 17, 3, tzinfo=timezone.utc).timestamp())
+    assert retention.expiration(leap) == int(datetime(2029, 2, 28, 17, 3, tzinfo=timezone.utc).timestamp())
+    assert table.meta.client.meta.endpoint_url.rstrip("/") == "http://127.0.0.1:18431"
+    db = carscan.dynamodb.create_table(
+        TableName=f"retention-{uuid.uuid4().hex}", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "user_email", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": name, "AttributeType": "S"} for name in ("user_email", "sk")])
+    now = int(time.time())
+    try:
+        keys = [f"job#uploads/{now}123-x.jpg", f"job#manual/{now}", "plates", "job#manual/1000000000", "job#manual/bad"]
+        for key, stamp in zip(keys, [now, now, now, 1000000000, "bad"], strict=True):
+            db.put_item(Item={"user_email": "test", "sk": key, "timestamp": stamp})
+        assert retention.backfill(db) == retention.Counts(eligible=3, expired=1, invalid=1, unrelated=1)
+        assert retention.backfill(db, apply=True).updated == 2
+        assert retention.backfill(db, apply=True).updated == 0
+        rows = db.scan(ConsistentRead=True)["Items"]
+        assert {r["sk"] for r in rows if "expires_at" in r} == set(keys[:2])
+    finally:
+        db.delete()
+
+
+def test_scan_retention_api():
+    user = f"ttl-{uuid.uuid4().hex}@basistech.com"
+    headers = {"Cookie": f"user_session={conftest_module.signed_user_session(user)}"}
+    event = _http_event("POST", "/api/manual", headers)
+    event["body"] = json.dumps({"plate": "ABC123"})
+    data = json.loads(lambda_handler(event, {})["body"])["data"]
+    key = {"user_email": user, "sk": data["sk"]}
+    try:
+        row = table.get_item(Key=key, ConsistentRead=True)["Item"]
+        assert row["expires_at"] == retention.expiration(int(row["timestamp"]))
+        row.update(expires_at=int(time.time()), image_key="uploads/expired.jpg")
+        table.put_item(Item=row)
+        for path, params, expected in [
+            ("history", {"show_all": "1"}, []),
+            ("status", {"job_id": data["sk"][4:]}, {"status": "expired"}),
+            ("image-url", {"key": data["sk"][4:]}, {"error": "Not found"}),
+        ]:
+            event = _http_event("GET", f"/api/{path}", headers)
+            event["queryStringParameters"] = params
+            assert json.loads(lambda_handler(event, {})["body"]) == expected
+    finally:
+        table.delete_item(Key=key)

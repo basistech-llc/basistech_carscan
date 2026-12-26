@@ -125,3 +125,8 @@ gemini-sync:
 gemini-db: bin/DynamoDBLocal.jar
 	@mkdir -p var/gemini-db
 	java -Djava.library.path=bin/DynamoDBLocal_lib -jar bin/DynamoDBLocal.jar -sharedDb -dbPath var/gemini-db -port 18430
+
+# Preview scan TTLs in Basis AWS. ARGS=--apply fills missing future expirations.
+.PHONY: scan-retention
+scan-retention:
+	poetry run python -m app.retention $(ARGS)
