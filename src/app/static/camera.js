@@ -1,7 +1,8 @@
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const UPLOAD_TIMEOUT_SECONDS = 10;
-const MAX_PHOTO_SIDE = 4096; // Stays within the iOS Safari canvas limit
+const FRAME_WIDTH = 640;
+const FRAME_HEIGHT = 480;
 
 // Abort/cancel support: when [live] is clicked, we stop upload and polling
 let scanController = null;
@@ -30,9 +31,15 @@ function stopTimestampOverlay() {
   }
 }
 
+const easternTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', timeZoneName: 'short',
+  month: 'short', day: 'numeric', year: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit'
+});
+
 function updateTimestampOverlay() {
   const el = document.getElementById('timestamp-overlay');
-  if (el) el.textContent = new Date().toLocaleString();
+  if (el) el.textContent = easternTime.format(new Date());
 }
 
 function startTimestampOverlay() {
@@ -95,7 +102,7 @@ function renderUsage(data, monthly) {
   set('count', totals.calls.toLocaleString());
   set('cost', usageCost(totals));
   set('unit', monthly ? 'Month' : 'Day');
-  set('status', data.start + ' – ' + data.end + ' · UTC · All users');
+  set('status', data.start + ' – ' + data.end + ' · Eastern Time · All users');
   set('note', (totals.calls ? totals.failed + ' failed · ' + totals.unpriced + ' unpriced' :
     'No recorded calls') + ' · ' + (totals.elapsed_ms / 1000).toFixed(2) + ' seconds total. ' +
     (totals.unpriced ? 'Totals exclude unknown costs. ' : '') +
@@ -139,15 +146,29 @@ function cancelScan() {
   pollIntervalId = null;
 }
 
+/** Fit the entire upright image in the same padded frame used for plate evaluation. */
+function drawScanFrame(target, source, width, height) {
+  target.width = FRAME_WIDTH;
+  target.height = FRAME_HEIGHT;
+  const scale = Math.min(1, FRAME_WIDTH / width, FRAME_HEIGHT / height);
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  const ctx = target.getContext('2d');
+  ctx.fillStyle = '#727272';
+  ctx.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, Math.floor((FRAME_WIDTH - w) / 2), Math.floor((FRAME_HEIGHT - h) / 2), w, h);
+}
+
 /** Re-encode a library photo as an upright JPEG without its metadata (such as location). */
 async function toJpeg(file) {
   const photo = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(photo.width, photo.height));
   const target = document.createElement('canvas');
-  target.width = Math.round(photo.width * scale);
-  target.height = Math.round(photo.height * scale);
-  target.getContext('2d').drawImage(photo, 0, 0, target.width, target.height);
-  photo.close();
+  try {
+    drawScanFrame(target, photo, photo.width, photo.height);
+  } finally {
+    photo.close();
+  }
   const jpeg = await new Promise(resolve => target.toBlob(resolve, 'image/jpeg', 0.95));
   if (!jpeg) throw new Error('Photo could not be converted');
   return jpeg;
@@ -202,32 +223,30 @@ async function post_image(image, controller = beginScan()) {
 }
 
 
-/**
- * Draw 12pt yellow sans-serif date/time at bottom of canvas
- */
-function addTimestampToCanvas(ctx, w, h) {
-  const now = new Date();
-  const text = now.toLocaleString();
-  ctx.font = '12px sans-serif';
+function stampCameraFrame(ctx, capturedAt) {
+  const text = easternTime.format(capturedAt);
+  ctx.font = 'bold 16px sans-serif';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'black';
   ctx.fillStyle = 'yellow';
-  ctx.textBaseline = 'bottom';
-  ctx.fillText(text, 8, h - 8);
+  ctx.strokeText(text, 8, FRAME_HEIGHT - 8);
+  ctx.fillText(text, 8, FRAME_HEIGHT - 8);
 }
 
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
   const controller = beginScan();
-  stopTimestampOverlay();
-  // Draw video frame to canvas with timestamp
   const w = video.videoWidth;
   const h = video.videoHeight;
-  if (w > 0 && h > 0) {
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, w, h);
-    addTimestampToCanvas(ctx, w, h);
+  if (!w || !h) {
+    showResult("Camera not ready", "Wait for the preview and try again.", false);
+    return;
   }
+  stopTimestampOverlay();
+  const capturedAt = new Date();
+  drawScanFrame(canvas, video, w, h);
+  stampCameraFrame(canvas.getContext('2d'), capturedAt);
 
   // Stop video stream and switch to canvas view
   const stream = video.srcObject;
@@ -460,7 +479,7 @@ async function loadHistory(showAll = false) {
                     ${hasOcr ? `<div class="h-ocr">OCR: ${escapeHtml(item.ocr_text)}</div>` : ''}
                     ${hasTopMatches ? `<div class="h-matches">Top: ${item.top_matches.slice(0, 3).map(m => escapeHtml(m.plate || m)).join(', ')}</div>` : ''}
                     <div class="h-sub">
-                        ${new Date((item.timestamp || 0) * 1000).toLocaleString()}
+                        ${easternTime.format((item.timestamp || 0) * 1000)}
                         ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(sk.slice(4))}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
                     </div>
                 </div>
@@ -480,7 +499,9 @@ async function loadHistory(showAll = false) {
 }
 
 // Fetch only on directory access or after typing pauses. Ignore stale replies.
-async function loadAllPlates(request) {
+async function loadAllPlates(request = directoryRequest) {
+  const footer = document.getElementById('roster-updated');
+  if (footer) footer.textContent = '';
   const tbody = document.getElementById('all-plates-body');
   if (!tbody) return;
   const query = document.getElementById('all-plates-search')?.value || '';
@@ -493,6 +514,12 @@ async function loadAllPlates(request) {
     if (!res.ok) throw new Error('Directory unavailable');
     const rows = await res.json();
     if (request !== directoryRequest) return;
+    if (footer) {
+      const updated = Date.parse(res.headers.get('Last-Modified'));
+      footer.textContent = Number.isFinite(updated)
+        ? 'Last updated ' + easternTime.format(updated)
+        : 'Last update time unavailable';
+    }
     tbody.innerHTML = rows.map(row =>
       `<tr><td>${escapeHtml(row.plate || '')}</td><td>${escapeHtml(row.name || '')}</td></tr>`
     ).join('');

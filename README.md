@@ -124,6 +124,16 @@ timeouts, HTTP 429 and temporary 5xx responses are also retried up to twice.
 
 ## Refresh both rosters
 
+To inspect recent Brivo changes without writing to either database, run
+`make brivo-changes HOURS=12` or `make brivo-changes HOURS=24` (default).
+This reads [Brivo audit events](https://apidocs.brivo.com/access/references/events.yaml)
+using the configured Brivo credentials. It filters by processing time and shows
+the event time in Eastern Time, action, target ID and changed field names.
+One edit can generate several events. Treat target IDs as candidates for
+lookup. Some objects are no longer available or are not users. A custom
+registration edit can leave the user's `updated` timestamp unchanged.
+Keep reports private. This command does not replace roster reconciliation.
+
 Run **`make brivo-refresh`** from the repository root with Poetry, Python
 3.13, Java 17+ and an active Basis SSO session (`make login`). This command
 **writes to AWS**, even if Make defaults to local mode. It prints each stage
@@ -133,7 +143,8 @@ and page count without printing credentials, names or plate numbers.
    version of `BrivoApiKeyArn` from the deployment in `us-east-2`. The local
    credential file is ignored.
 2. Download pages of 100 users. Request `expand=customFields` on each
-   individual user, pausing 250 ms between requests. Expect several minutes
+   individual user, pausing 250 ms between requests. Both the primary and
+   Auto 2 registration fields retain the same owner ID. Expect several minutes
    for a large directory. The CLI prints progress every ten users. An error,
    a count mismatch or an empty roster stops the refresh before either write.
 3. Write and verify the roster in DynamoDB Local on port 18430, then replace
@@ -154,7 +165,15 @@ Starting another scan, submitting a manual lookup or returning to live video
 discards earlier results. A request already received by the server may still
 appear in history. Deletion follows changes to the image key during a rename.
 
-Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen.
+Camera and library scans fit the entire image into a 640 × 480 JPEG before
+upload. Gray padding preserves the aspect ratio without cropping or enlarging
+small photos. The camera shows Eastern time on the live preview and burns the
+capture date, time with seconds, and EST or EDT into the saved JPEG. Library
+uploads receive no timestamp. S3 stores the resized JPEG. The original
+library photo stays on the device.
+
+Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen
+with LOW thinking.
 It sends no roster owner names. A conditional job write prevents duplicate
 delivery from resubmitting the same upload. If an attempt dies, a redelivery
 after 60 seconds takes over the job and sends the photo again. Failed scans and unreadable
@@ -165,6 +184,10 @@ after normalizing case, spaces and hyphens identifies an owner. Repeated
 entries for one Brivo user count once. Distinct user IDs remain ambiguous
 even when names match. Lookup and Gemini hints share the parser. Unlisted
 numbers remain visible without being replaced by a similar registered number.
+
+The bottom of the **All** tab shows the last successful refresh of the displayed
+roster. Filtering the list preserves that timestamp. The camera, history and
+roster show Eastern Time with EST or EDT, regardless of device time zone.
 
 New upload names start with Unix milliseconds and the signed-in uploader's
 sanitized email username. When a plate is read, the app copies the image to
@@ -177,8 +200,9 @@ plate numbers and uploader identities, so keep logs and listings private.
 ## Gemini usage and pricing
 
 The authenticated **Usage** tab shows system-wide calls, failures, elapsed
-seconds and estimated USD. The default view covers today and 29 previous UTC
-dates. The monthly view covers the current month and five preceding months.
+seconds and estimated USD. The default view covers today and 29 previous
+Eastern calendar dates. The monthly view covers the current Eastern month
+and five preceding months.
 Each attempted call counts once, including failed and unreadable responses.
 Dry runs, invalid desktop files and roster refreshes do not count.
 Unknown charges are excluded and flagged. Historical runs without token
@@ -200,15 +224,16 @@ The next scan or `make gemini-sync` retries it locally with the same record ID.
 If the JAR is missing, run `make bin/DynamoDBLocal.jar` before the first scan.
 
 For local catalog refreshes set `CARSCAN_PRICING_API_KEY` to a Google Cloud
-Billing API-restricted key. The CLI checks once per active UTC day until
+Billing API-restricted key. The CLI checks once per active Eastern day until
 successful. Without a key it uses saved rates or the published December 25,
 2026 standard global Hydrogen rates. The desktop caches the local snapshot in
 `var/gemini-prices.json`. Estimates exclude credits, discounts and taxes.
 Cached reads are subtracted from ordinary input, and reasoning counts as output.
 
-After deployment, one EventBridge rule runs at 00:00 and 12:00 UTC. It checks
+After deployment, one EventBridge rule runs every six hours at 1 and 7 AM
+and PM EST (2 and 8 AM and PM EDT). It checks
 [Google list prices](https://docs.cloud.google.com/billing/docs/how-to/get-pricing-information-api)
-until one complete snapshot succeeds that UTC day, and refreshes the Brivo roster
+until one complete snapshot succeeds that Eastern day, and refreshes the Brivo roster
 each time. The five-minute heartbeat performs neither operation. Enable
 `cloudbilling.googleapis.com` in the Google project and add a Cloud Billing
 API-restricted key as the top-level `pricing_api_key` field in the existing
@@ -274,7 +299,8 @@ on the global endpoint. Each photo is a separate billable request. Check that
 global processing is approved for these photos and any roster before use.
 Directories are scanned in filename order without recursion. JPEG, PNG, WebP,
 HEIC and HEIF files are rotated according to EXIF and re-encoded as JPEG without
-original metadata. Pixel dimensions are preserved after rotation. Visible details in the entire photo are transmitted.
+original metadata. The CLI uses the same 640 × 480 padded frame and LOW thinking
+as the web scanner. Visible details in the entire photo are transmitted.
 
 Omit `--plates` for an independent reading. With it, **every request includes
 the roster hints**. The input is a JSON array such as
@@ -356,3 +382,61 @@ and `GOOGLE_CLOUD_PROJECT` to the target project ID. ADC uses Lambda's temporary
 function. Allow outbound HTTPS to Google STS, IAM Credentials and the model API.
 Verify from the actual Lambda role with an approved test image and confirm an
 unrelated role cannot impersonate the service account before rollout.
+
+## Local plate-cropping experiment
+
+On a Mac with the desktop prerequisites, run `make crop-experiment` to process
+`var/uploads` and `var/test-images` locally. The first run uses uv to fetch
+NumPy and ONNX Runtime and downloads the checksum-pinned
+[YOLOv9 tiny 640 plate detector](https://github.com/ankandrew/open-image-models/releases/tag/assets).
+Open `var/crop-experiment/640x480/detection.html` to inspect the full frames and crops.
+Keep that directory private. It contains vehicle photos and may include people.
+No Gemini requests are made by default. Run `make crop-test` for offline tests.
+
+The experiment preserves originals and writes a metadata-free 640 × 480 JPEG
+under `var/crop-experiment/640x480/<source-hash>/full.jpg`. Each photo is
+oriented upright and scaled down to fit, with gray padding where needed.
+Detection, cropping and full-frame Gemini trials all use this saved copy.
+The original high-resolution experiment and its cached responses stay separate.
+
+The detector pads the frame to 640 × 640. A single detection at confidence
+0.60 or higher gets 25% padding per side on the 640 × 480 frame.
+A second candidate at 0.25 or higher, weak detections
+and crops smaller than 48 by 16 pixels use the full frame. Detection timings
+exclude initial decoding and model loading. Identical files count once.
+
+Only with approval for billable transfers to Vertex AI, use
+`make crop-experiment ARGS="--project $GOOGLE_CLOUD_PROJECT --plates all_plates.json"`.
+This sends **all full frames** as controls, including unrelated photos, plus
+accepted crops, each with LOW and HIGH thinking. Omit `--plates` to omit hints.
+Use `--limit N` for a pilot or `--workers 1` for sequential timing (default 4).
+The dashboard in `var/crop-experiment/640x480/comparison.html` compares complete pairs,
+reuses full results on fallback and adds local detection time to crop modes.
+SDK time includes the network. Costs use saved or fallback prices. Calls
+are metered in desktop DynamoDB Local. Successful calls are reused on resume
+for the same project, prompt, model and inputs. Move the experiment directory
+aside before changing preprocessing or running independent replicates.
+
+For optional scoring, supply `var/crop-experiment/labels.json` keyed by photo
+directory ID with values like `{"plate":"001ABC","state":"MA"}`. Leave uncertain
+images unlabeled. Use `--results` with the printed trial directory to rebuild
+the comparison offline. Readable counts alone do not establish accuracy.
+
+## Scan retention
+
+Manual and photo scans expire five calendar years after entry or upload in UTC.
+February 29 becomes February 28 at the same time. DynamoDB TTL uses numeric
+epoch seconds in `expires_at` on `cala-garage-scans`. The original job key
+anchors retries. History, status and image links exclude expired scans while
+DynamoDB deletion is pending. Roster and usage data have no scan TTL.
+
+With Basis SSO, run `make AWS_REGION=us-east-2 scan-retention` to preview
+legacy rows. Review invalid and overdue counts before running
+`make AWS_REGION=us-east-2 scan-retention ARGS=--apply`. This fills only
+missing future expirations, conditional on an unchanged timestamp. Review
+overdue or invalid records separately. Repeat after deploying the writer to
+catch intervening scans. Verify TTL is enabled on `expires_at` separately.
+
+S3 expires uploads after 365 days, so older history can outlive its photo.
+Deleting a scan manually removes its linked image and history sooner.
+Scan retention does not manage independent dataset copies.

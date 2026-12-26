@@ -18,7 +18,8 @@ import re
 import os
 import time
 from typing import Any, Dict
-from datetime import datetime, timezone
+from datetime import datetime
+from email.utils import formatdate
 import json
 import argparse
 from pathlib import Path
@@ -30,7 +31,7 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
-from . import audit, brivo, usage
+from . import audit, brivo, retention, usage
 from .plates import parse_plates, plate_number
 
 logger = Logger(child=True)
@@ -76,11 +77,17 @@ def canonicalize_brivo_plates(obj_array):
     return sorted(out, key=lambda row: row["plate"])
 
 
-def get_all_plates():
+def roster_snapshot() -> tuple[list, int | None]:
+    """Read the displayed plates and their refresh time from the same item."""
     item = table.get_item(Key={'user_email': 'plates', 'sk': 'plates'}).get('Item')
     if not item or 'plates' not in item:
-        return []
-    return canonicalize_brivo_plates(item['plates'])
+        return [], None
+    stamp = item.get("timestamp")
+    return canonicalize_brivo_plates(item['plates']), int(stamp) if stamp else None
+
+
+def get_all_plates():
+    return roster_snapshot()[0]
 
 
 def roster_name(plate: str, roster: list) -> str:
@@ -105,7 +112,7 @@ def uploader_name(user: str) -> str:
 # --- API Routes ---
 
 def refresh_carscan():
-    """Run twice daily. Either source can fail without replacing its last good data."""
+    """Run every six hours. Each source retains its last good data on failure."""
     prices_ok = roster_ok = False
     try:
         secret = boto3.client("secretsmanager").get_secret_value(SecretId=os.environ["GOOGLE_SECRET_ARN"])
@@ -128,7 +135,7 @@ def usage_report():
     period = (router.current_event.query_string_parameters or {}).get("period", "30d")
     if period not in ("30d", "6m"):
         return Response(status_code=400, content_type="application/json", body='{"error":"Bad period"}')
-    data = usage.report(table, period == "6m", datetime.now(timezone.utc).date())
+    data = usage.report(table, period == "6m", datetime.now(usage.EASTERN).date())
     return Response(status_code=200, content_type="application/json", body=data.model_dump_json(),
                     headers={"Cache-Control": "no-store"})
 
@@ -176,6 +183,8 @@ def get_scan_status() -> Dict[str, Any]:
         logger.exception("unknown table %s",table)
 
     item = response.get("Item")
+    if item and retention.expired(item):
+        return {"status": "expired"}
     if not item or item.get("processing"):
         if item and time.time() - int(item["timestamp"]) > SCAN_TIMEOUT_SECONDS:
             return {"status": "complete", "data": {"result": "Scan timed out"}}
@@ -211,7 +220,7 @@ def get_user_history() -> list:
             ScanIndexForward=False,
             Limit=limit,
         )
-        items.extend(resp.get("Items", []))
+        items.extend(row for row in resp.get("Items", []) if not retention.expired(row))
     items.sort(key=lambda it: it.get("timestamp", 0), reverse=True)
     items = items[:limit]
     cutoff = int(time.time()) - (30 * 24 * 3600)  # 30 days ago
@@ -313,7 +322,7 @@ def get_image_presigned_url() -> Dict[str, Any]:
         )
     resp = table.get_item(Key={"user_email": user, "sk": f"job#{key}"}, ConsistentRead=True)
     image_key = resp.get("Item", {}).get("image_key")
-    if not image_key or image_key == "manual":
+    if not image_key or image_key == "manual" or retention.expired(resp["Item"]):
         return Response(
             status_code=404,
             content_type="application/json",
@@ -329,7 +338,7 @@ def get_image_presigned_url() -> Dict[str, Any]:
 
 @router.post("/all-plates")
 @router.get("/all-plates")
-def get_all_plates_api() -> list | Response:
+def get_all_plates_api() -> Response:
     """Log authenticated directory reads and filter by plate or name."""
     user = router.context.get("user_email")
     if not user:
@@ -339,11 +348,15 @@ def get_all_plates_api() -> list | Response:
     if not isinstance(query, str) or len(query) > 128:
         return Response(status_code=400, content_type="application/json", body='{"error":"Invalid search"}')
     term = query.strip().casefold()
-    rows = [row for row in get_all_plates()
+    plates, updated = roster_snapshot()
+    rows = [row for row in plates
             if term in row["plate"].casefold() or term in row["name"].casefold()]
     audit.Event(action="search" if term else "directory", actor=user, query=query.strip() or None,
                 outcome=f"{len(rows)} results").write(dynamodb)
-    return rows
+    headers = {"Cache-Control": "private, no-store"}
+    if updated:
+        headers["Last-Modified"] = formatdate(updated, usegmt=True)
+    return Response(status_code=200, content_type="application/json", headers=headers, body=json.dumps(rows))
 
 
 @router.post("/manual")
@@ -360,8 +373,9 @@ def manual_entry() -> Dict[str, Any]:
         return Response(status_code=400, content_type="application/json",
                         body='{"error":"Invalid plate"}')
 
-    # Generate a unique job_id for manual entries
-    job_id = f"manual/{time.time_ns()}"
+    stamp = time.time_ns()
+    entered = stamp // 1_000_000_000
+    job_id = f"manual/{stamp}"
 
     u = lookup_result(plate)
 
@@ -370,7 +384,8 @@ def manual_entry() -> Dict[str, Any]:
         "sk": f"job#{job_id}",
         "plate": plate,
         "result": u,
-        "timestamp": int(time.time()),
+        "timestamp": entered,
+        retention.TTL: retention.expiration(entered),
         "image_key": "manual",
     }
     audit.save_scan(table, item, "manual")
@@ -473,6 +488,7 @@ def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
     job = {"user_email": user, "sk": f"job#{key}"}
     claimed = int(time.time())
     item = {**job, "image_key": key, "timestamp": claimed, "plate": None,
+            retention.TTL: retention.expiration(retention.scan_time(job["sk"], claimed)),
             "source_etag": etag, "processing": True, "result": "Processing"}
     try:
         # Take over a claim left by an attempt that died, but never one still in progress.

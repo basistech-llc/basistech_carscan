@@ -10,6 +10,7 @@ from decimal import Decimal
 from uuid import uuid4
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from zoneinfo import ZoneInfo
 
 import requests
 from boto3.dynamodb.conditions import Key
@@ -21,6 +22,7 @@ PK, SK = "user_email", "sk"
 PRICE_KEY = {PK: PARTITION, SK: "prices"}
 LAST_KEY = "LastEvaluatedKey"
 USD = "USD"
+EASTERN = ZoneInfo("America/New_York")
 
 
 class Rates(BaseModel):
@@ -124,7 +126,7 @@ class Price(BaseModel):
 
 def refresh_prices(table, api_key: str):
     """Replace the complete rate snapshot only after validating all five SKUs."""
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(EASTERN).date().isoformat()
     previous = current_rates(table)
     if previous.source == "catalog" and previous.as_of == today:
         return
@@ -180,13 +182,18 @@ def report(table, monthly: bool, today: date) -> Report:
     while day <= today:
         result.periods[day.strftime(fmt)] = Totals()
         day += timedelta(days=monthrange(day.year, day.month)[1] if monthly else 1)
-    condition = Key(PK).eq(PARTITION) & Key(SK).between(f"call#{start}", f"call#{today + timedelta(days=1)}")
+    def boundary(day):
+        # UTC keys have a suffix after the time, excluding the upper midnight.
+        local = datetime.combine(day, datetime.min.time(), tzinfo=EASTERN)
+        return "call#" + local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    condition = Key(PK).eq(PARTITION) & Key(SK).between(boundary(start), boundary(today + timedelta(days=1)))
     page = table.query(KeyConditionExpression=condition, ConsistentRead=True)
     while True:
         for row in page["Items"]:
             call = Call.model_validate(row)
             result.totals.add(call)  # pylint: disable=no-member
-            result.periods[call.started.strftime(fmt)].add(call)
+            result.periods[call.started.astimezone(EASTERN).strftime(fmt)].add(call)
         if LAST_KEY not in page:
             return result
         page = table.query(KeyConditionExpression=condition, ConsistentRead=True, ExclusiveStartKey=page[LAST_KEY])
