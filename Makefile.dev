@@ -326,10 +326,19 @@ sam-lint:
 	AWS_REGION=us-east-1 poetry run cfn-lint template.yaml
 	sam validate --lint
 
+RELEASE_FILE := .aws-sam/build/MyWebFunction/app/release.json
+
 sam-build:
 	make lint
 	poetry export -f requirements.txt --output src/requirements.txt --without-hashes
 	sam build
+	git log -1 --format='{"commit":"%H","committed_at":"%cI"}' > $(RELEASE_FILE)
+
+# Stamp the tested artifact immediately before either deployment path submits it.
+.PHONY: sam-stamp
+sam-stamp:
+	jq -e '.deployed_at = (now | todateiso8601)' $(RELEASE_FILE) > $(RELEASE_FILE).tmp
+	mv $(RELEASE_FILE).tmp $(RELEASE_FILE)
 
 .PHONY: sam-deploy sam-deploy-guided
 sam-deploy sam-deploy-guided:
@@ -337,6 +346,7 @@ sam-deploy sam-deploy-guided:
 	$(MAKE) login
 	$(MAKE) sam-build
 	$(MAKE) check
+	$(MAKE) sam-stamp
 	sam deploy --profile basistech --region $(BASIS_REGION) $(if $(filter sam-deploy-guided,$@),--guided)
 
 list-domains:

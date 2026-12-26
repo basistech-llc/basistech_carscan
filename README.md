@@ -39,6 +39,19 @@ identity before building, and run checks before deployment. The supplied
 `samconfig.toml` sets `CertificateArn=""` for automatic certificate creation.
 If deploying without that config, explicitly pass a blank value or an existing ARN.
 
+## Version report
+
+`GET /ver` returns public, uncached text with the CarScan and Python versions,
+full Git commit, commit time and deployment start time. Both times use Eastern
+time with EST or EDT. The existing `/version` JSON route keeps its version
+and ISO deployment timestamp fields.
+
+`make sam-build` records the Git commit and committer time in the built Lambda
+package at `app/release.json`. Both Make deployment targets use `jq` to add
+the current time just before invoking SAM deploy. Run them from a clean checkout
+of the intended commit. A missing value displays as `n/a` when running from
+source or using an unstamped build.
+
 ## Sign-in policy
 
 Only verified Google Workspace accounts with both a `basistech.com` email
@@ -46,6 +59,11 @@ domain and a matching signed [hosted domain claim](https://developers.google.com
 can sign in. Subdomains are excluded. Edit `ALLOWED_DOMAINS` in
 `src/app/constants.py` and redeploy to change access. The first deployment of
 this restriction invalidates existing sessions. Users sign in again.
+
+After sign-in, the browser keeps the secure, HTTP-only cookie for seven days.
+CarScan enforces the same fixed limit from sign-in, even if the cookie is
+retained longer. Logging out or clearing site data ends browser access sooner.
+Existing browser-session cookies gain persistence on the next sign-in.
 
 ## Operator audit log
 

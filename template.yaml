@@ -13,7 +13,6 @@ Globals:
     Environment:
       Variables:
         LOG_LEVEL: !Ref LogLevel
-        DEPLOYMENT_TIMESTAMP: !Ref DeploymentTimestamp
         GOOGLE_APPLICATION_CREDENTIALS: /var/task/aws-google.wif
         GOOGLE_CLOUD_PROJECT: visitor-log-468815
         GOOGLE_SECRET_ARN: !Ref GoogleClientSecretArn
@@ -54,11 +53,6 @@ Parameters:
   BrivoScanTable:
     Type: String
     Description: "Table name of table that holds log entries"
-
-  DeploymentTimestamp:
-    Type: String
-    Default: 'Not Set'
-    Description: "Deployment UTC timestamp."
 
 Conditions:
   # Logic: If CertificateArn is empty, we create a new one

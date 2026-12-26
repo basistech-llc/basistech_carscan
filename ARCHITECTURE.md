@@ -17,6 +17,7 @@ Lambda Function (main.py)
     ↓
 ├─→ Unauthenticated: GET / → landing page (Google Login)
 ├─→ GET /auth/login → redirect to Google OIDC
+├─→ GET /ver → public plain-text release and Python details (Eastern timestamps)
 ├─→ GET /auth/callback → exchange code, set user_session cookie, redirect to /
 ├─→ Authenticated: GET / → camera app (camera.html)
 ├─→ Authentication Middleware (user_session cookie, set after OIDC)
@@ -157,7 +158,7 @@ Lambda Function (main.py)
 ### Security
 
 #### Current Implementation
-- Google OIDC authentication; session cookie (`user_session`) set after successful login
+- Google OIDC authentication; signed `user_session` cookie with a seven-day browser and server lifetime
 - State parameter signed with HMAC (CSRF/replay); PKCE for code exchange
 - Secrets (Google client, Brivo API key) in AWS Secrets Manager
 - IAM policies restrict Lambda permissions
@@ -166,7 +167,6 @@ Lambda Function (main.py)
 We use **itsdangerous.URLSafeTimedSerializer** for the OIDC `state` parameter (signed, time-limited) rather than JWT. Rationale: itsdangerous is purpose-built for this (dumps/loads with `max_age`), has clear exceptions (BadSignature, SignatureExpired), and keeps the code simple. Using JWT for state would remove one dependency but add more manual payload/options and less specific exceptions. Decision: keep itsdangerous unless we explicitly want to drop that dependency. See also `src/app/oidc.py` module docstring.
 
 #### Remaining / Optional
-- Session expiration (cookie is long-lived; consider Max-Age)
 - CSRF tokens on state-changing API calls
 - Rate limiting; input sanitization
 
@@ -185,8 +185,7 @@ We use **itsdangerous.URLSafeTimedSerializer** for the OIDC `state` parameter (s
 
 ### AWS SAM Deployment
 ```bash
-sam build
-sam deploy --profile <profile-name>
+make AWS_REGION=us-east-2 sam-deploy
 ```
 
 ### Environment Variables
@@ -203,7 +202,7 @@ sam deploy --profile <profile-name>
 
 ## Limitations & Known Issues
 
-1. **Authentication**: Google OIDC is implemented; session cookie has no explicit expiration
+1. **Authentication**: Existing browser-session cookies need a new sign-in to gain seven-day persistence
 2. **Error Handling**: Minimal error handling and user feedback
 3. **Plate Detection**: Simple confidence threshold; no validation or formatting
 4. **Brivo Integration**: Owner information can become stale between roster refreshes

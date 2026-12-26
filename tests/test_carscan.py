@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 import os
+import platform
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread
@@ -18,7 +19,7 @@ from botocore.exceptions import ClientError, BotoCoreError
 
 import conftest as conftest_module
 from conftest import http_event as _http_event
-from app import audit, carscan, gemini, retention
+from app import audit, carscan, gemini, main, retention
 from app.carscan import s3_client, table
 from app.main import workspace_email, COOKIE_SALT as APP_COOKIE_SALT, lambda_handler, logger
 from app.oidc import OIDC_STATE_SALT as APP_OIDC_SALT
@@ -30,6 +31,33 @@ def test_conftest_salts_match_app():
     """Conftest salt constants must match app so test cookies and OIDC state verify."""
     assert conftest_module.COOKIE_SALT == APP_COOKIE_SALT, "conftest.COOKIE_SALT must match app.main.COOKIE_SALT"
     assert conftest_module.OIDC_STATE_SALT == APP_OIDC_SALT, "conftest.OIDC_STATE_SALT must match app.oidc.OIDC_STATE_SALT"
+
+
+def test_public_version_report(tmp_path, monkeypatch):
+    """The public report uses the packaged commit and actual runtime across DST."""
+    metadata = tmp_path / "release.json"
+    monkeypatch.setattr(main, "RELEASE_FILE", metadata)
+    event = _http_event("GET", "/ver")
+    assert "Deployed n/a" in lambda_handler(event, {})["body"]
+    commit = "abc12345" * 5
+    metadata.write_text(json.dumps({"commit": commit, "committed_at": "2026-07-02T01:22:33+00:00",
+                                    "deployed_at": "2026-12-26T16:17:39Z"}))
+    response = lambda_handler(event, {})
+    assert response["statusCode"] == 200
+    assert response["headers"]["Cache-Control"] == "no-store"
+    assert response["body"].splitlines() == [
+        f"CarScan {main.__version__}", f"Python {platform.python_version()}", f"Git commit {commit}",
+        "Committed 2026-07-01 21:22:33 EDT", "Deployed 2026-12-26 11:17:39 EST"]
+    legacy = lambda_handler(_http_event("GET", "/version"), {})
+    assert json.loads(legacy["body"]) == {"version": main.__version__, "DEPLOYMENT_TIMESTAMP": "2026-12-26T16:17:39+00:00"}
+
+
+def test_session_lifetime():
+    """Exercise signed cookies from just inside and outside the seven-day limit."""
+    for age, status in [(604740, 200), (604801, 401)]:
+        signed = conftest_module.signed_user_session("week@basistech.com", age=age)
+        request = _http_event("GET", "/api/history", {"Cookie": f"user_session={signed}"})
+        assert lambda_handler(request, {})["statusCode"] == status
 
 
 def test_get_root_without_cookie_returns_landing():

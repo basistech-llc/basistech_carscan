@@ -18,7 +18,7 @@ import urllib.request
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlparse
 
-from itsdangerous import URLSafeTimedSerializer
+from itsdangerous import TimestampSigner, URLSafeTimedSerializer
 import pytest
 
 # Must match app.main.COOKIE_SALT and app.oidc.OIDC_STATE_SALT (test_conftest_salts_match_app enforces).
@@ -357,9 +357,13 @@ with patch("app.oidc.get_oidc_config_hash", return_value=_TEST_COOKIE_SECRET):
     import app.main as _app_main  # noqa: E402, F401
 
 
-def signed_user_session(email: str) -> str:
+def signed_user_session(email: str, age: int = 0) -> str:
     """Return a signed user_session cookie value (same secret/salt as main)."""
-    signer = URLSafeTimedSerializer(secret_key=_TEST_COOKIE_SECRET, salt=COOKIE_SALT)
+    class SessionSigner(TimestampSigner):
+        def get_timestamp(self):
+            return super().get_timestamp() - age
+
+    signer = URLSafeTimedSerializer(secret_key=_TEST_COOKIE_SECRET, salt=COOKIE_SALT, signer=SessionSigner)
     return signer.dumps(email)
 
 
