@@ -189,6 +189,23 @@ test('a delayed manual response cannot overwrite a newer lookup', async () => {
   assert.strictEqual(resultName.innerText, 'XYZ789');
 });
 
+test('the scan frame preserves a portrait, widescreen image and small image', () => {
+  for (const [w, h, expected] of [
+    [3000, 4000, [140, 0, 360, 480]],
+    [1920, 1080, [0, 60, 640, 360]],
+    [300, 150, [170, 165, 300, 150]],
+  ]) {
+    const draws = [];
+    const target = { getContext: () => ({
+      fillRect: (...args) => draws.push(args),
+      drawImage: (...args) => draws.push(args),
+    }) };
+    dom.window.drawScanFrame(target, video, w, h);
+    assert.deepStrictEqual([target.width, target.height], [640, 480]);
+    assert.deepStrictEqual(draws, [[0, 0, 640, 480], [video, ...expected]]);
+  }
+});
+
 test('returning to live video discards a frame still being encoded', async () => {
   for (const id of ['timestamp-overlay', 'scan-btn']) {
     const element = dom.window.document.createElement('div');
@@ -199,6 +216,11 @@ test('returning to live video discards a frame still being encoded', async () =>
   let encode;
   canvas.toBlob = callback => { encode = callback; };
   await dom.window.captureAndScan();
+  assert.strictEqual(encode, undefined);
+  Object.defineProperties(video, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } });
+  canvas.getContext = () => ({ fillRect() {}, drawImage() {} });
+  await dom.window.captureAndScan();
+  assert.deepStrictEqual([canvas.width, canvas.height], [640, 480]);
   dom.window.goLive();
   encode(new dom.window.Blob(['x']));
   assert.deepStrictEqual(sent, []);

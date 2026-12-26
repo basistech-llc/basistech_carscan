@@ -49,7 +49,9 @@ def test_batch(tmp_path, capsys, desktop_table):
     paths = list(scanner.photos([tmp_path]))
     assert paths == list(scanner.photos([tmp_path / name for name in ("a.JPG", "b.png", "c.png", "d.png")]))
     with Image.open(io.BytesIO(scanner.photo_bytes(paths[0]))) as decoded:
-        assert decoded.size == (10, 30) and not decoded.getexif()
+        assert decoded.size == (640, 480) and not decoded.getexif()
+        assert decoded.getpixel((320, 250))[0] < 20  # Rotated upright, no enlargement.
+        assert decoded.getpixel((330, 240))[0] > 90
 
     requests = []
     replies = iter(['{"plate":"001ABC","state":null,"readable":true}',
@@ -103,6 +105,7 @@ def test_batch(tmp_path, capsys, desktop_table):
     assert rejected.estimated_usd is None and rejected.elapsed_ms >= 0
     assert all(c.outcome == "ok" and str(c.estimated_usd) == "0.000234" for c in calls)
     for url, body in requests:
+        assert body["generationConfig"]["thinkingConfig"]["thinking_level"] == "LOW"
         assert "locations/global/publishers/google/models/gemini-4-hydrogen:generateContent" in url
         prompt, photo = body["contents"][0]["parts"]
         assert "private" not in prompt["text"]

@@ -1,7 +1,8 @@
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const UPLOAD_TIMEOUT_SECONDS = 10;
-const MAX_PHOTO_SIDE = 4096; // Stays within the iOS Safari canvas limit
+const FRAME_WIDTH = 640;
+const FRAME_HEIGHT = 480;
 
 // Abort/cancel support: when [live] is clicked, we stop upload and polling
 let scanController = null;
@@ -137,15 +138,29 @@ function cancelScan() {
   pollIntervalId = null;
 }
 
+/** Fit the entire upright image in the same padded frame used for plate evaluation. */
+function drawScanFrame(target, source, width, height) {
+  target.width = FRAME_WIDTH;
+  target.height = FRAME_HEIGHT;
+  const scale = Math.min(1, FRAME_WIDTH / width, FRAME_HEIGHT / height);
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  const ctx = target.getContext('2d');
+  ctx.fillStyle = '#727272';
+  ctx.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, Math.floor((FRAME_WIDTH - w) / 2), Math.floor((FRAME_HEIGHT - h) / 2), w, h);
+}
+
 /** Re-encode a library photo as an upright JPEG without its metadata (such as location). */
 async function toJpeg(file) {
   const photo = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(photo.width, photo.height));
   const target = document.createElement('canvas');
-  target.width = Math.round(photo.width * scale);
-  target.height = Math.round(photo.height * scale);
-  target.getContext('2d').drawImage(photo, 0, 0, target.width, target.height);
-  photo.close();
+  try {
+    drawScanFrame(target, photo, photo.width, photo.height);
+  } finally {
+    photo.close();
+  }
   const jpeg = await new Promise(resolve => target.toBlob(resolve, 'image/jpeg', 0.95));
   if (!jpeg) throw new Error('Photo could not be converted');
   return jpeg;
@@ -200,32 +215,17 @@ async function post_image(image, controller = beginScan()) {
 }
 
 
-/**
- * Draw 12pt yellow sans-serif date/time at bottom of canvas
- */
-function addTimestampToCanvas(ctx, w, h) {
-  const now = new Date();
-  const text = now.toLocaleString();
-  ctx.font = '12px sans-serif';
-  ctx.fillStyle = 'yellow';
-  ctx.textBaseline = 'bottom';
-  ctx.fillText(text, 8, h - 8);
-}
-
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
   const controller = beginScan();
-  stopTimestampOverlay();
-  // Draw video frame to canvas with timestamp
   const w = video.videoWidth;
   const h = video.videoHeight;
-  if (w > 0 && h > 0) {
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, w, h);
-    addTimestampToCanvas(ctx, w, h);
+  if (!w || !h) {
+    showResult("Camera not ready", "Wait for the preview and try again.", false);
+    return;
   }
+  stopTimestampOverlay();
+  drawScanFrame(canvas, video, w, h);
 
   // Stop video stream and switch to canvas view
   const stream = video.srcObject;
