@@ -15,3 +15,5 @@ secrets/
 *.json
 .env
 .env.local
+
+!etc/dynamodb_carscan-audit-log.json

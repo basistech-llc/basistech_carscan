@@ -233,3 +233,33 @@ test('a rejected deletion reports failure and keeps the photo open', async () =>
 });
 
 after(() => dom.window.close());
+
+test('All sends settled searches and ignores stale directory responses', async () => {
+  const { document, Event } = dom.window;
+  const tab = document.createElement('div');
+  tab.id = 'all-tab';
+  tab.innerHTML = '<input id="all-plates-search"><table><tbody id="all-plates-body"></tbody></table>';
+  document.body.append(tab);
+  const input = tab.querySelector('input');
+  const sent = [];
+  let finish;
+  dom.window.fetch = (_, options) => {
+    const { query } = JSON.parse(options.body);
+    sent.push(query);
+    if (!query) return new Promise(resolve => { finish = resolve; });
+    return reply([{plate:'ABC', name:'<Alice>'}]);
+  };
+  document.dispatchEvent(new Event('DOMContentLoaded'));
+  assert.deepEqual(sent, []);
+  dom.window.showTab('all');
+  for (const term of ['A', 'AB']) {
+    input.value = term;
+    input.dispatchEvent(new Event('input'));
+  }
+  await pause(350);
+  assert.deepEqual(sent, ['', 'AB']);
+  finish(await reply([]));
+  await pause(0);
+  assert.equal(tab.querySelector('tbody').textContent, 'ABC<Alice>');
+  tab.remove();
+});

@@ -15,6 +15,9 @@ BASIS_AWS := command aws --profile basistech --region $(BASIS_REGION) --no-cli-p
 ################################################################
 ## Bring in combined makefile
 
+ifeq ($(MAKECMDGOALS),log)
+AWS_REGION := $(BASIS_REGION)
+endif
 include Makefile.dev
 
 install-ubuntu:
@@ -47,10 +50,14 @@ dump-scans:
 
 # BRIVO_SECRET_ARN is the AWS read fallback when local Brivo credentials are absent.
 .PHONY: brivo-check
-ifeq ($(MAKECMDGOALS),brivo-check)
+ifneq ($(filter brivo-check log,$(MAKECMDGOALS)),)
 override ARGS := $(value ARGS)
 export ARGS
 endif
+.PHONY: log
+log:
+	@set -f; poetry run python -m tools.audit_log $$ARGS
+
 brivo-check:
 	@set -f; poetry run python -m src.app.brivo --check $$ARGS
 
