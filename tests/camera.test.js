@@ -207,6 +207,16 @@ test('the scan frame preserves a portrait, widescreen image and small image', ()
   }
 });
 
+test('the burned-in zone distinguishes the repeated hour at daylight saving time end', () => {
+  const stamps = [];
+  const ctx = { strokeText() {}, fillText: text => stamps.push(text) };
+  for (const hour of ['05', '06']) {
+    dom.window.stampCameraFrame(ctx, new Date(`2026-11-01T${hour}:30:12Z`));
+  }
+  assert.match(stamps[0], /Nov 1, 2026.*1:30:12 AM EDT/);
+  assert.match(stamps[1], /Nov 1, 2026.*1:30:12 AM EST/);
+});
+
 test('returning to live video discards a frame still being encoded', async () => {
   for (const id of ['timestamp-overlay', 'scan-btn']) {
     const element = dom.window.document.createElement('div');
@@ -215,12 +225,17 @@ test('returning to live video discards a frame still being encoded', async () =>
   }
   const sent = serve({});
   let encode;
-  canvas.toBlob = callback => { encode = callback; };
+  const steps = [];
+  canvas.toBlob = callback => { steps.push('encode'); encode = callback; };
   await dom.window.captureAndScan();
   assert.strictEqual(encode, undefined);
   Object.defineProperties(video, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } });
-  canvas.getContext = () => ({ fillRect() {}, drawImage() {} });
+  canvas.getContext = () => ({
+    fillRect() {}, drawImage() { steps.push('frame'); }, strokeText() {},
+    fillText(text) { steps.push(text); }
+  });
   await dom.window.captureAndScan();
+  assert.match(steps.join('|'), /^frame\|.* E[SD]T\|encode$/);
   assert.deepStrictEqual([canvas.width, canvas.height], [640, 480]);
   dom.window.goLive();
   encode(new dom.window.Blob(['x']));

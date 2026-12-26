@@ -139,8 +139,10 @@ appear in history. Deletion follows changes to the image key during a rename.
 
 Camera and library scans fit the entire image into a 640 × 480 JPEG before
 upload. Gray padding preserves the aspect ratio without cropping or enlarging
-small photos. The clock appears only on the live preview. S3 stores the
-resized JPEG. The original library photo stays on the device.
+small photos. The camera shows Eastern time on the live preview and burns the
+capture date, time with seconds, and EST or EDT into the saved JPEG. Library
+uploads receive no timestamp. S3 stores the resized JPEG. The original
+library photo stays on the device.
 
 Lambda sends each uploaded JPEG and normalized plate hints to Gemini 4 Hydrogen
 with LOW thinking.
