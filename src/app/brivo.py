@@ -43,6 +43,7 @@ _cli_key: ContextVar[str | None] = ContextVar("brivo_cli_key", default=None)
 TOKEN_URL = 'https://auth.brivo.com/oauth/token'
 BASE_API = 'https://api.brivo.com/v1/api'
 PLATE_FIELD = "Auto Registration - Plate Number"
+PLATE_FIELDS = (PLATE_FIELD, "Auto 2 Registration-Plate Number")
 PLATE_CUSTOM_FIELD_ID = 629120  # from your HAR (Auto Registration - Plate Number)
 _CF_ID_CACHE = {}
 
@@ -156,6 +157,15 @@ class BrivoClient:
             raise ValueError("Unexpected users response")
         return users, page.get(COUNT)
 
+    def load_registrations(self, user):
+        """Read both vehicle slots for one roster user or audit target."""
+        detail = self.get(f"{USERS}/{user['id']}", {EXPAND: CUSTOM_FIELDS}).json()
+        if str(detail["id"]) != str(user["id"]):
+            raise ValueError("Brivo user detail ID mismatch")
+        for field in detail[CUSTOM_FIELDS] or []:
+            if field["fieldName"] in PLATE_FIELDS:
+                user[field["fieldName"]] = field.get("value")
+
 
 def authenticated_request(method, endpoint, params=None):
     if method.lower() != "get":
@@ -203,10 +213,7 @@ def get_all_users(pageSize=100, expand=False, *, credentials=None, progress=None
                         progress(f"Fetching custom fields for user {index} of {target}")
                     # Avoid bursts of individual requests to the Brivo gateway.
                     time.sleep(0.25)
-                    detail = client.get(f"{USERS}/{user['id']}", {EXPAND: CUSTOM_FIELDS}).json()
-                    for field in detail[CUSTOM_FIELDS] or []:
-                        if field["fieldName"] == PLATE_FIELD:
-                            user[PLATE_FIELD] = field.get("value")
+                    client.load_registrations(user)
                 yield user
             offset = end
             if offset == total:
@@ -274,17 +281,22 @@ def brivo_lookup(plate: str) -> str:
         return get_user_detail(u['id'])
     return None
 
+def plate_entries(user):
+    """Parse the two Brivo registration slots independently downstream."""
+    for field in PLATE_FIELDS:
+        plate = (user.get(field) or "").strip()
+        if plate:
+            yield {"id": user["id"], "firstName": user["firstName"],
+                   "lastName": user["lastName"], "plate": plate}
+
+
 def dump_all_plates(verbose=False, *, credentials=None, progress=None):
     """
     Returns an array of JSON objects with .id, .firstName, .lastName, .plate
     """
     ret = []
     for u in get_all_users(expand=True, credentials=credentials, progress=progress):
-        if u.get(PLATE_FIELD):
-            rec = {'id':u['id'],
-                        'firstName':u['firstName'],
-                        'lastName': u['lastName'],
-                        'plate': u.get(PLATE_FIELD)}
+        for rec in plate_entries(u):
             ret.append(rec)
             if verbose:
                 print(rec)
@@ -425,8 +437,8 @@ def main():
 def run_query(args):
     if args.dump:
         for u in get_all_users(expand=True):
-            if u.get(PLATE_FIELD):
-                print(u['id'], u['firstName'], u['lastName'], u.get(PLATE_FIELD))
+            for entry in plate_entries(u):
+                print(entry['id'], entry['firstName'], entry['lastName'], entry['plate'])
     elif args.plate:
         print(json.dumps(brivo_lookup(args.plate),indent=4,default=str))
     elif args.name:

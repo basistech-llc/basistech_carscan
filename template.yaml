@@ -133,7 +133,7 @@ Resources:
         RefreshEvent:
           Type: Schedule
           Properties:
-            Schedule: cron(0 0,12 * * ? *)
+            Schedule: cron(0 0,6,12,18 * * ? *)
             Input: '{"source":"aws.events","task":"refresh-carscan"}'
         HeartbeatEvent:
           Type: Schedule

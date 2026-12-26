@@ -124,6 +124,7 @@ test('usage distinguishes unknown costs and lists newest periods first', () => {
   dom.window.renderUsage({start:'2026-01-01', end:'2026-02-01', totals:row,
     periods:{'2026-01':row,'2026-02':row},rates:{source:'published',as_of:'2026-01-01'}}, true);
   assert.equal(doc.querySelector('#usage-cost').textContent, 'Unknown');
+  assert.match(doc.querySelector('#usage-status').textContent, /Eastern Time/);
   assert.equal(doc.querySelector('#usage-rows td').textContent, '2026-02');
   assert.match(doc.querySelector('#usage-note').textContent, /1 unpriced/);
 });
@@ -266,13 +267,18 @@ test('All shows the saved refresh time below the filtered roster', async () => {
   dom.window.fetch = () => new Response(JSON.stringify(rows), { headers: { 'Last-Modified': stamp } });
   search.value = 'Sam';
   await dom.window.loadAllPlates();
-  const expected = new Date(stamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-  assert.strictEqual(footer.textContent, 'Last updated ' + expected);
+  const expected = footer.textContent;
+  assert.match(expected, /Last updated Nov 14, 2023.*5:13:20 PM EST/);
   assert.strictEqual(tab.querySelectorAll('tbody tr').length, 1);
   search.value = '';
   dom.window.renderAllPlatesTable();
   assert.strictEqual(tab.querySelectorAll('tbody tr').length, 2);
-  assert.strictEqual(footer.textContent, 'Last updated ' + expected);
+  assert.strictEqual(footer.textContent, expected);
+  dom.window.fetch = () => new Response(JSON.stringify(rows), {
+    headers: { 'Last-Modified': 'Wed, 15 Jul 2026 02:13:20 GMT' }
+  });
+  await dom.window.loadAllPlates();
+  assert.match(footer.textContent, /Jul 14, 2026.*10:13:20 PM EDT/);
   dom.window.fetch = () => new Response(JSON.stringify(rows));
   await dom.window.loadAllPlates();
   assert.strictEqual(footer.textContent, 'Last update time unavailable');

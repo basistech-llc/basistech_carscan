@@ -548,7 +548,7 @@ def test_usage_report(api_event, tmp_path):
     from decimal import Decimal  # pylint: disable=import-outside-toplevel
     from app import usage  # pylint: disable=import-outside-toplevel
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(usage.EASTERN).replace(hour=12)
     event = _http_event("GET", "/api/usage")
     assert lambda_handler(event, {})["statusCode"] == 401
     event["headers"] = api_event["headers"]
@@ -557,7 +557,7 @@ def test_usage_report(api_event, tmp_path):
     calls = []
     try:
         for days in (0, 29, 30, 200):
-            call = usage.Call(started=now - timedelta(days=days), rates=usage.Rates(),
+            call = usage.Call(started=(now - timedelta(days=days)).astimezone(timezone.utc), rates=usage.Rates(),
                               elapsed_ms=125, response_id="private-id")
             if days:
                 call.outcome = "ok"
@@ -586,6 +586,25 @@ def test_usage_report(api_event, tmp_path):
         assert len(monthly["periods"]) == 6
         assert monthly["totals"]["calls"] >= 3
         assert usage.report(table, True, now.date().replace(month=2, day=1)).start.month == 9
+    finally:
+        for call in calls:
+            table.delete_item(Key={"user_email": usage.PARTITION, "sk": f"call#{call.started.isoformat()}#{call.call_id}"})
+
+
+def test_eastern_usage_boundaries():
+    """Count both repeated fall hours and stop at midnight after the offset change."""
+    from datetime import datetime, date  # pylint: disable=import-outside-toplevel
+    from app import usage  # pylint: disable=import-outside-toplevel
+    day = date(2032, 11, 7)
+    times = ["07T03:59", "07T04:00", "07T05:30", "07T06:30", "08T04:59", "08T05:00"]
+    calls = [usage.Call(started=datetime.fromisoformat(f"2032-11-{t}:00Z"), rates=usage.Rates()) for t in times]
+    before = usage.report(table, False, day)
+    try:
+        for call in calls:
+            call.save(table)
+        after = usage.report(table, False, day)
+        assert after.model_dump()["totals"]["calls"] - before.model_dump()["totals"]["calls"] == 5
+        assert after.periods[str(day)].calls - before.periods[str(day)].calls == 4
     finally:
         for call in calls:
             table.delete_item(Key={"user_email": usage.PARTITION, "sk": f"call#{call.started.isoformat()}#{call.call_id}"})

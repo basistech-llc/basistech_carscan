@@ -18,7 +18,7 @@ import re
 import os
 import time
 from typing import Any, Dict
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import formatdate
 import json
 import argparse
@@ -112,7 +112,7 @@ def uploader_name(user: str) -> str:
 # --- API Routes ---
 
 def refresh_carscan():
-    """Run twice daily. Either source can fail without replacing its last good data."""
+    """Run every six hours. Each source retains its last good data on failure."""
     prices_ok = roster_ok = False
     try:
         secret = boto3.client("secretsmanager").get_secret_value(SecretId=os.environ["GOOGLE_SECRET_ARN"])
@@ -135,7 +135,7 @@ def usage_report():
     period = (router.current_event.query_string_parameters or {}).get("period", "30d")
     if period not in ("30d", "6m"):
         return Response(status_code=400, content_type="application/json", body='{"error":"Bad period"}')
-    data = usage.report(table, period == "6m", datetime.now(timezone.utc).date())
+    data = usage.report(table, period == "6m", datetime.now(usage.EASTERN).date())
     return Response(status_code=200, content_type="application/json", body=data.model_dump_json(),
                     headers={"Cache-Control": "no-store"})
 

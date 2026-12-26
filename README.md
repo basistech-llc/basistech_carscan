@@ -96,6 +96,16 @@ timeouts, HTTP 429 and temporary 5xx responses are also retried up to twice.
 
 ## Refresh both rosters
 
+To inspect recent Brivo changes without writing to either database, run
+`make brivo-changes HOURS=12` or `make brivo-changes HOURS=24` (default).
+This reads [Brivo audit events](https://apidocs.brivo.com/access/references/events.yaml)
+using the configured Brivo credentials. It filters by processing time and shows
+the event time in Eastern Time, action, target ID and changed field names.
+One edit can generate several events. Treat target IDs as candidates for
+lookup. Some objects are no longer available or are not users. A custom
+registration edit can leave the user's `updated` timestamp unchanged.
+Keep reports private. This command does not replace roster reconciliation.
+
 Run **`make brivo-refresh`** from the repository root with Poetry, Python
 3.13, Java 17+ and an active Basis SSO session (`make login`). This command
 **writes to AWS**, even if Make defaults to local mode. It prints each stage
@@ -105,7 +115,8 @@ and page count without printing credentials, names or plate numbers.
    version of `BrivoApiKeyArn` from the deployment in `us-east-2`. The local
    credential file is ignored.
 2. Download pages of 100 users. Request `expand=customFields` on each
-   individual user, pausing 250 ms between requests. Expect several minutes
+   individual user, pausing 250 ms between requests. Both the primary and
+   Auto 2 registration fields retain the same owner ID. Expect several minutes
    for a large directory. The CLI prints progress every ten users. An error,
    a count mismatch or an empty roster stops the refresh before either write.
 3. Write and verify the roster in DynamoDB Local on port 18430, then replace
@@ -145,7 +156,8 @@ even when names match. Lookup and Gemini hints share the parser. Unlisted
 numbers remain visible without being replaced by a similar registered number.
 
 The bottom of the **All** tab shows the last successful refresh of the displayed
-roster in your device’s local time. Filtering the list preserves that timestamp.
+roster. Filtering the list preserves that timestamp. The camera, history and
+roster show Eastern Time with EST or EDT, regardless of device time zone.
 
 New upload names start with Unix milliseconds and the signed-in uploader's
 sanitized email username. When a plate is read, the app copies the image to
@@ -158,8 +170,9 @@ plate numbers and uploader identities, so keep logs and listings private.
 ## Gemini usage and pricing
 
 The authenticated **Usage** tab shows system-wide calls, failures, elapsed
-seconds and estimated USD. The default view covers today and 29 previous UTC
-dates. The monthly view covers the current month and five preceding months.
+seconds and estimated USD. The default view covers today and 29 previous
+Eastern calendar dates. The monthly view covers the current Eastern month
+and five preceding months.
 Each attempted call counts once, including failed and unreadable responses.
 Dry runs, invalid desktop files and roster refreshes do not count.
 Unknown charges are excluded and flagged. Historical runs without token
@@ -181,15 +194,16 @@ The next scan or `make gemini-sync` retries it locally with the same record ID.
 If the JAR is missing, run `make bin/DynamoDBLocal.jar` before the first scan.
 
 For local catalog refreshes set `CARSCAN_PRICING_API_KEY` to a Google Cloud
-Billing API-restricted key. The CLI checks once per active UTC day until
+Billing API-restricted key. The CLI checks once per active Eastern day until
 successful. Without a key it uses saved rates or the published December 25,
 2026 standard global Hydrogen rates. The desktop caches the local snapshot in
 `var/gemini-prices.json`. Estimates exclude credits, discounts and taxes.
 Cached reads are subtracted from ordinary input, and reasoning counts as output.
 
-After deployment, one EventBridge rule runs at 00:00 and 12:00 UTC. It checks
+After deployment, one EventBridge rule runs every six hours at 1 and 7 AM
+and PM EST (2 and 8 AM and PM EDT). It checks
 [Google list prices](https://docs.cloud.google.com/billing/docs/how-to/get-pricing-information-api)
-until one complete snapshot succeeds that UTC day, and refreshes the Brivo roster
+until one complete snapshot succeeds that Eastern day, and refreshes the Brivo roster
 each time. The five-minute heartbeat performs neither operation. Enable
 `cloudbilling.googleapis.com` in the Google project and add a Cloud Billing
 API-restricted key as the top-level `pricing_api_key` field in the existing

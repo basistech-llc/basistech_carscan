@@ -31,9 +31,15 @@ function stopTimestampOverlay() {
   }
 }
 
+const easternTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', timeZoneName: 'short',
+  month: 'short', day: 'numeric', year: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit'
+});
+
 function updateTimestampOverlay() {
   const el = document.getElementById('timestamp-overlay');
-  if (el) el.textContent = new Date().toLocaleString();
+  if (el) el.textContent = easternTime.format(new Date());
 }
 
 function startTimestampOverlay() {
@@ -94,7 +100,7 @@ function renderUsage(data, monthly) {
   set('count', totals.calls.toLocaleString());
   set('cost', usageCost(totals));
   set('unit', monthly ? 'Month' : 'Day');
-  set('status', data.start + ' – ' + data.end + ' · UTC · All users');
+  set('status', data.start + ' – ' + data.end + ' · Eastern Time · All users');
   set('note', (totals.calls ? totals.failed + ' failed · ' + totals.unpriced + ' unpriced' :
     'No recorded calls') + ' · ' + (totals.elapsed_ms / 1000).toFixed(2) + ' seconds total. ' +
     (totals.unpriced ? 'Totals exclude unknown costs. ' : '') +
@@ -458,7 +464,7 @@ async function loadHistory(showAll = false) {
                     ${hasOcr ? `<div class="h-ocr">OCR: ${escapeHtml(item.ocr_text)}</div>` : ''}
                     ${hasTopMatches ? `<div class="h-matches">Top: ${item.top_matches.slice(0, 3).map(m => escapeHtml(m.plate || m)).join(', ')}</div>` : ''}
                     <div class="h-sub">
-                        ${new Date((item.timestamp || 0) * 1000).toLocaleString()}
+                        ${easternTime.format((item.timestamp || 0) * 1000)}
                         ${canShowImage ? `<button type="button" class="btn-show-image" data-image-key="${escapeHtml(sk.slice(4))}" onclick="event.stopPropagation(); showImageModal(this.getAttribute('data-image-key'))">Show</button>` : ''}
                     </div>
                 </div>
@@ -490,9 +496,7 @@ async function loadAllPlates() {
     renderAllPlatesTable();
     const updated = Date.parse(res.headers.get('Last-Modified'));
     footer.textContent = Number.isFinite(updated)
-      ? 'Last updated ' + new Date(updated).toLocaleString(undefined, {
-        dateStyle: 'medium', timeStyle: 'short'
-      })
+      ? 'Last updated ' + easternTime.format(updated)
       : 'Last update time unavailable';
   } catch (e) {
     footer.textContent = 'Car list unavailable';

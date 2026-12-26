@@ -57,7 +57,7 @@ def main():
         credentials = brivo.Credentials.model_validate_json(secret["SecretString"])
         print("Authenticating with Brivo and downloading users with custom fields")
         plates = brivo.dump_all_plates(credentials=credentials, progress=print)
-        print(f"Found {len(plates)} users with plate entries")
+        print(f"Found {len(plates)} registration entries")
         if not plates:
             print("No plates returned. Both databases unchanged.")
             return 1

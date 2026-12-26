@@ -15,7 +15,19 @@ from google.oauth2.credentials import Credentials
 from PIL import Image
 import pytest
 
-from tools import brivo_refresh, gemini_scan as scanner
+from tools import brivo_changes, brivo_refresh, gemini_scan as scanner
+
+
+def test_audit_change_summary():
+    """Keep the edited user distinct from the administrator and discard private values."""
+    event = brivo_changes.Event.model_validate({
+        "uuid": "change", "processed": "2026-07-01T02:00:05Z", "occurred": "2026-07-01T02:00:00Z",
+        "securityAction": {"action": "Modify User"}, "actor": {"id": 99, "name": "Private"},
+        "eventObject": {"id": 23, "name": "Private"},
+        "eventData": {"propertyChanges": [{"property": "cf_Auto 2 Registration-Plate Number",
+                                           "previousValue": "", "currentValue": "PRIVATE"}]}})
+    assert event.summary() == "2026-06-30 10:00:00 PM EDT  Modify User  target=23  cf_Auto 2 Registration-Plate Number"
+    assert "private" not in event.model_dump_json().lower()
 
 
 @pytest.fixture
