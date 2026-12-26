@@ -80,6 +80,7 @@ def client_for(project: str, timeout: int) -> genai.Client:
 
 def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call) -> Reading:
     config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=Reading,
+                                         thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
                                          automatic_continuation=False)
     contents = [prompt, types.Part.from_bytes(data=photo, mime_type="image/jpeg")]
     start = time.monotonic_ns()

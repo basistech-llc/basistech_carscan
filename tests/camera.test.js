@@ -124,6 +124,7 @@ test('usage distinguishes unknown costs and lists newest periods first', () => {
   dom.window.renderUsage({start:'2026-01-01', end:'2026-02-01', totals:row,
     periods:{'2026-01':row,'2026-02':row},rates:{source:'published',as_of:'2026-01-01'}}, true);
   assert.equal(doc.querySelector('#usage-cost').textContent, 'Unknown');
+  assert.match(doc.querySelector('#usage-status').textContent, /Eastern Time/);
   assert.equal(doc.querySelector('#usage-rows td').textContent, '2026-02');
   assert.match(doc.querySelector('#usage-note').textContent, /1 unpriced/);
 });
@@ -189,6 +190,33 @@ test('a delayed manual response cannot overwrite a newer lookup', async () => {
   assert.strictEqual(resultName.innerText, 'XYZ789');
 });
 
+test('the scan frame preserves a portrait, widescreen image and small image', () => {
+  for (const [w, h, expected] of [
+    [3000, 4000, [140, 0, 360, 480]],
+    [1920, 1080, [0, 60, 640, 360]],
+    [300, 150, [170, 165, 300, 150]],
+  ]) {
+    const draws = [];
+    const target = { getContext: () => ({
+      fillRect: (...args) => draws.push(args),
+      drawImage: (...args) => draws.push(args),
+    }) };
+    dom.window.drawScanFrame(target, video, w, h);
+    assert.deepStrictEqual([target.width, target.height], [640, 480]);
+    assert.deepStrictEqual(draws, [[0, 0, 640, 480], [video, ...expected]]);
+  }
+});
+
+test('the burned-in zone distinguishes the repeated hour at daylight saving time end', () => {
+  const stamps = [];
+  const ctx = { strokeText() {}, fillText: text => stamps.push(text) };
+  for (const hour of ['05', '06']) {
+    dom.window.stampCameraFrame(ctx, new Date(`2026-11-01T${hour}:30:12Z`));
+  }
+  assert.match(stamps[0], /Nov 1, 2026.*1:30:12 AM EDT/);
+  assert.match(stamps[1], /Nov 1, 2026.*1:30:12 AM EST/);
+});
+
 test('returning to live video discards a frame still being encoded', async () => {
   for (const id of ['timestamp-overlay', 'scan-btn']) {
     const element = dom.window.document.createElement('div');
@@ -197,8 +225,18 @@ test('returning to live video discards a frame still being encoded', async () =>
   }
   const sent = serve({});
   let encode;
-  canvas.toBlob = callback => { encode = callback; };
+  const steps = [];
+  canvas.toBlob = callback => { steps.push('encode'); encode = callback; };
   await dom.window.captureAndScan();
+  assert.strictEqual(encode, undefined);
+  Object.defineProperties(video, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } });
+  canvas.getContext = () => ({
+    fillRect() {}, drawImage() { steps.push('frame'); }, strokeText() {},
+    fillText(text) { steps.push(text); }
+  });
+  await dom.window.captureAndScan();
+  assert.match(steps.join('|'), /^frame\|.* E[SD]T\|encode$/);
+  assert.deepStrictEqual([canvas.width, canvas.height], [640, 480]);
   dom.window.goLive();
   encode(new dom.window.Blob(['x']));
   assert.deepStrictEqual(sent, []);
@@ -230,6 +268,36 @@ test('a rejected deletion reports failure and keeps the photo open', async () =>
   await dom.window.deleteScan('job#uploads/photo.jpg', true);
   assert.match(message, /Could not delete/);
   assert.ok(!modal.classList.contains('hidden'));
+});
+
+test('All shows the saved refresh time below the filtered roster', async () => {
+  const { document } = dom.window;
+  const html = readFileSync(join(__dirname, '../src/app/templates/camera.html'), 'utf8');
+  const tab = new dom.window.DOMParser().parseFromString(html, 'text/html').getElementById('all-tab');
+  document.body.appendChild(tab);
+  const footer = tab.querySelector('.all-plates-table-wrapper + #roster-updated');
+  const search = tab.querySelector('input');
+  const stamp = 'Tue, 14 Nov 2023 22:13:20 GMT';
+  const rows = [{ plate: 'ABC123', name: 'Sam' }, { plate: 'XYZ789', name: 'Lee' }];
+  dom.window.fetch = () => new Response(JSON.stringify(rows), { headers: { 'Last-Modified': stamp } });
+  search.value = 'Sam';
+  await dom.window.loadAllPlates();
+  const expected = footer.textContent;
+  assert.match(expected, /Last updated Nov 14, 2023.*5:13:20 PM EST/);
+  assert.strictEqual(tab.querySelectorAll('tbody tr').length, 1);
+  search.value = '';
+  dom.window.renderAllPlatesTable();
+  assert.strictEqual(tab.querySelectorAll('tbody tr').length, 2);
+  assert.strictEqual(footer.textContent, expected);
+  dom.window.fetch = () => new Response(JSON.stringify(rows), {
+    headers: { 'Last-Modified': 'Wed, 15 Jul 2026 02:13:20 GMT' }
+  });
+  await dom.window.loadAllPlates();
+  assert.match(footer.textContent, /Jul 14, 2026.*10:13:20 PM EDT/);
+  dom.window.fetch = () => new Response(JSON.stringify(rows));
+  await dom.window.loadAllPlates();
+  assert.strictEqual(footer.textContent, 'Last update time unavailable');
+  tab.remove();
 });
 
 after(() => dom.window.close());

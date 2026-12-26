@@ -46,7 +46,9 @@ def local_brivo(tmp_path, monkeypatch):
         def do_GET(self):
             calls.append((self.path, self.headers, None))
             if self.path == "/v1/api/users/1?expand=customFields":
-                fields = [{"fieldName": brivo.PLATE_FIELD, "value": "PRIVATE"}]
+                fields = [{"fieldName": brivo.PLATE_FIELD, "value": "PRIVATE"},
+                          {"fieldName": "Auto 2 Registration-Plate Number", "value": "001ABC"},
+                          {"fieldName": "Auto 2 Color", "value": "Blue"}]
                 self.reply(200, {"id": 1, "customFields": fields})
             elif "expand=" in self.path:
                 self.reply(400, {"error": "invalid expansion"})
@@ -162,7 +164,7 @@ def test_default_no_and_failed_check_never_write(local_brivo, monkeypatch):
 def test_refresh_progress(local_brivo):
     messages = []
     rows = brivo.dump_all_plates(progress=messages.append)
-    assert rows[0]["plate"] == "PRIVATE"
+    assert [(r["id"], r["plate"]) for r in rows] == [(1, "PRIVATE"), (1, "001ABC")]
     assert [call[0] for call in local_brivo] == [
         "/oauth/token", "/v1/api/users?offset=0&pageSize=100",
         "/v1/api/users/1?expand=customFields", "/v1/api/users?offset=1&pageSize=100"]
