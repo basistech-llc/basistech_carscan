@@ -116,7 +116,7 @@ install-playright:
 PYLINT_OPTS:=--output-format=parseable --fail-under=$(PYLINT_THRESHOLD) --verbose
 
 pylint: $(PYR)
-	poetry run pylint  $(PYLINT_OPTS) src tests
+	poetry run python -m pylint $(PYLINT_OPTS) src tests tools/audit_log.py
 
 ## Mypy static analysis
 mypy: $(PYR)

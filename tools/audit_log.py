@@ -18,6 +18,8 @@ from src.app import audit
 EASTERN = ZoneInfo("America/New_York")
 CURSOR = "LastEvaluatedKey"
 START_KEY = "ExclusiveStartKey"
+KEY_CONDITION = "KeyConditionExpression"
+FORWARD = "ScanIndexForward"
 
 
 def bounds(start: date | None, end: date | None, today: date):
@@ -38,7 +40,7 @@ def events(table, lower, upper, **options):
     month = (upper - timedelta(microseconds=1)).date().replace(day=1)
     while month >= lower.date().replace(day=1):
         condition = Key(audit.MONTH).eq(month.isoformat()[:7]) & window
-        request = dict(KeyConditionExpression=condition, ScanIndexForward=False, **options)
+        request = {KEY_CONDITION: condition, FORWARD: False, **options}
         while True:
             page = table.query(**request)
             for row in page["Items"]:
