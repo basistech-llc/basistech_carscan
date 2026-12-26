@@ -62,8 +62,8 @@ async function initCamera() {
   }
 }
 
-// All-plates data: pre-loaded on page load, filtered by search
-let allPlatesData = [];
+let directoryTimer;
+let directoryRequest = 0;
 
 // Discount HTML tab selection
 // Used in HTML: onclick="showTab('scan')"
@@ -76,7 +76,9 @@ function showTab(tabName) {
   if (activeBtn) activeBtn.classList.add('active');
   if (tabName === 'usage') loadUsage();
   if (tabName === 'history') loadHistory();
-  if (tabName === 'all') renderAllPlatesTable();
+  clearTimeout(directoryTimer);
+  directoryRequest++;
+  if (tabName === 'all') loadAllPlates(directoryRequest);
 }
 
 let usageRequest = 0;
@@ -477,37 +479,26 @@ async function loadHistory(showAll = false) {
   }
 }
 
-/**
- * Pre-load all plates from API (background, on page load)
- */
-async function loadAllPlates() {
-  try {
-    const res = await apiCall('api/all-plates');
-    if (res.status === 401) return;
-    if (res.ok) {
-      allPlatesData = await res.json();
-    }
-  } catch (e) {
-    console.error('loadAllPlates failed', e);
-  }
-}
-
-/**
- * Render the all-plates table with current search filter
- */
-function renderAllPlatesTable() {
-  const query = (document.getElementById('all-plates-search')?.value || '').toLowerCase();
-  const filtered = query
-    ? allPlatesData.filter(row =>
-        (row.plate || '').toLowerCase().includes(query) ||
-        (row.name || '').toLowerCase().includes(query)
-      )
-    : allPlatesData;
+// Fetch only on directory access or after typing pauses. Ignore stale replies.
+async function loadAllPlates(request) {
   const tbody = document.getElementById('all-plates-body');
   if (!tbody) return;
-  tbody.innerHTML = filtered.map(row =>
-    `<tr><td>${escapeHtml(row.plate || '')}</td><td>${escapeHtml(row.name || '')}</td></tr>`
-  ).join('');
+  const query = document.getElementById('all-plates-search')?.value || '';
+  tbody.textContent = '';
+  try {
+    const res = await apiCall('api/all-plates', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query })
+    });
+    if (!res.ok) throw new Error('Directory unavailable');
+    const rows = await res.json();
+    if (request !== directoryRequest) return;
+    tbody.innerHTML = rows.map(row =>
+      `<tr><td>${escapeHtml(row.plate || '')}</td><td>${escapeHtml(row.name || '')}</td></tr>`
+    ).join('');
+  } catch {
+    if (request === directoryRequest) tbody.textContent = 'Directory unavailable';
+  }
 }
 
 function escapeHtml(s) {
@@ -571,10 +562,14 @@ document.addEventListener('DOMContentLoaded', () => {
   if (manualBtn) {
     manualBtn.addEventListener('click', manualSearch);
   }
-  loadAllPlates();
   const searchInput = document.getElementById('all-plates-search');
   if (searchInput) {
-    searchInput.addEventListener('input', renderAllPlatesTable);
+    searchInput.maxLength = 128;
+    searchInput.addEventListener('input', () => {
+      clearTimeout(directoryTimer);
+      const request = ++directoryRequest;
+      directoryTimer = setTimeout(() => loadAllPlates(request), 300);
+    });
   }
 });
 

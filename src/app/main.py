@@ -17,7 +17,8 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from .carscan import router as carscan_router, handle_s3_event
 from . import oidc as oidc_module
-from .carscan import refresh_carscan
+from .carscan import refresh_carscan, dynamodb
+from .audit import Event
 from .constants import ALLOWED_DOMAINS
 
 __version__ = '0.9.1'
@@ -165,33 +166,35 @@ def auth_callback() -> Response:
             callback_params=callback_params,
         )
         email = workspace_email(result["claims"])
-        if not email:
-            return Response(status_code=403, content_type="text/plain",
-                            body="Sign in with an authorized BasisTech Google Workspace account.")
-        # Signed cookie so it cannot be tampered with; value must be present for "signed in"
-        signed_value = _cookie_signer.dumps(email)
-        session_cookie = Cookie(
-            name="user_session",
-            value=signed_value,
-            path="/",
-            http_only=True,
-            same_site=SameSite.LAX_MODE,
-            secure=True,
-        )
-        logger.info("auth_callback success email=%s redirect=/", email)
-        return Response(
-            status_code=302,
-            headers={"Location": "/"},
-            cookies=[session_cookie],
-            body="",
-        )
     except Exception:  # pylint: disable=broad-except
         logger.exception("OIDC callback failed")
+        Event(action="login", actor=None, outcome="failed").write(dynamodb)
         return Response(
             status_code=400,
             content_type=content_types.APPLICATION_JSON,
             body='{"error":"Login failed"}',
         )
+    Event(action="login", actor=email, outcome="success" if email else "denied").write(dynamodb)
+    if not email:
+        return Response(status_code=403, content_type="text/plain",
+                        body="Sign in with an authorized BasisTech Google Workspace account.")
+    # Signed cookie so it cannot be tampered with; value must be present for "signed in"
+    signed_value = _cookie_signer.dumps(email)
+    session_cookie = Cookie(
+        name="user_session",
+        value=signed_value,
+        path="/",
+        http_only=True,
+        same_site=SameSite.LAX_MODE,
+        secure=True,
+    )
+    logger.info("auth_callback success email=%s redirect=/", email)
+    return Response(
+        status_code=302,
+        headers={"Location": "/"},
+        cookies=[session_cookie],
+        body="",
+    )
 
 
 @app.get("/hello")

@@ -1,11 +1,14 @@
 import urllib.parse
+from datetime import datetime, timezone
 import requests
 
-from app import oidc
-from app.main import workspace_email
+from conftest import http_event
+from app import audit, carscan, oidc
+from app.main import workspace_email, lambda_handler
+from tools import audit_log
 
 
-def test_end_to_end_oidc_stateless(fake_idp_server):
+def test_end_to_end_oidc_stateless(fake_idp_server, monkeypatch):
     """End-to-end OIDC flow: build auth URL, simulate IdP redirect, exchange code and verify claims."""
     cfg = oidc.load_openid_config(
         fake_idp_server["discovery"],
@@ -35,3 +38,15 @@ def test_end_to_end_oidc_stateless(fake_idp_server):
     claims = result["claims"]
     assert workspace_email(claims) == "alice@basistech.com"
     assert claims["name"] == "Alice Example"
+
+    # Exercise the callback using a fresh grant from the same local IdP.
+    monkeypatch.setattr(oidc, "get_oidc_config", lambda: cfg)
+    url, _ = oidc.build_oidc_authorization_url_stateless(openid_config=cfg)
+    redirect = requests.get(url, allow_redirects=False, timeout=10).headers["Location"]
+    event = http_event("GET", "/auth/callback")
+    event["queryStringParameters"] = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(redirect).query))
+    start = datetime.now(timezone.utc)
+    assert lambda_handler(event, {})["statusCode"] == 302
+    rows = audit_log.events(carscan.dynamodb.Table(audit.TABLE), start, datetime.now(timezone.utc))
+    row, = rows
+    assert row["action"] == "login" and row["actor"] == "alice@basistech.com" and row["outcome"] == "success"

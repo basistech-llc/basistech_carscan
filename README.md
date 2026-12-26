@@ -46,6 +46,33 @@ can sign in. Subdomains are excluded. Edit `ALLOWED_DOMAINS` in
 `src/app/constants.py` and redeploy to change access. The first deployment of
 this restriction invalidates existing sessions. Users sign in again.
 
+## Operator audit log
+
+Run `make log` for today and the preceding 29 calendar dates in Eastern time.
+Use `make log ARGS="--start-date 2026-12-01 --end-date 2026-12-15"` for
+an inclusive date range. A start alone runs through today. An end alone
+selects 30 days ending there. Output is newest first, one JSON object per
+line with EST or EDT. The command uses the Basis SSO profile and checks
+the account before querying the live table in us-east-2, even when the
+Makefile defaults to local services. Readers need DynamoDB Query permission.
+
+The app records sign-in callbacks (anonymous on failure or denial), manual
+and photo lookups, directory views and searches, and deletion requests and
+completions. Search runs on the server after 300 ms without input. The log
+includes the signed-in email, outcome, plate or search text and job reference
+when available. Protect the output as private data. No photos, returned
+owner records or OAuth tokens are copied to the log. History deletion leaves
+audit rows intact. The app has no audit viewer or audit deletion endpoint.
+
+Provision `carscan-audit-log` manually outside CloudFormation before deploying.
+Use `etc/dynamodb_carscan-audit-log.json` with deletion protection enabled
+and enable TTL on `expires_at`. The same schema is used by DynamoDB Local.
+Rows expire after five calendar years. The CLI omits expired rows pending
+TTL removal. Lambda receives only PutItem on this table. If logging fails,
+the app withholds new sessions and lookup results. Scan saves and history
+removals commit with their audit entries. A deletion request is recorded
+before S3 cleanup, so a request without completion may need investigation.
+
 ## Check Brivo access
 
 Run `make brivo-check` for the saved credentials, or use a temporary API key.
