@@ -30,7 +30,7 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler.router import Router
 from aws_lambda_powertools.event_handler import Response
 
-from . import brivo, usage
+from . import brivo, retention, usage
 from .plates import parse_plates, plate_number
 
 logger = Logger(child=True)
@@ -176,6 +176,8 @@ def get_scan_status() -> Dict[str, Any]:
         logger.exception("unknown table %s",table)
 
     item = response.get("Item")
+    if item and retention.expired(item):
+        return {"status": "expired"}
     if not item or item.get("processing"):
         if item and time.time() - int(item["timestamp"]) > SCAN_TIMEOUT_SECONDS:
             return {"status": "complete", "data": {"result": "Scan timed out"}}
@@ -211,7 +213,7 @@ def get_user_history() -> list:
             ScanIndexForward=False,
             Limit=limit,
         )
-        items.extend(resp.get("Items", []))
+        items.extend(row for row in resp.get("Items", []) if not retention.expired(row))
     items.sort(key=lambda it: it.get("timestamp", 0), reverse=True)
     items = items[:limit]
     cutoff = int(time.time()) - (30 * 24 * 3600)  # 30 days ago
@@ -314,7 +316,7 @@ def get_image_presigned_url() -> Dict[str, Any]:
         )
     resp = table.get_item(Key={"user_email": user, "sk": f"job#{key}"}, ConsistentRead=True)
     image_key = resp.get("Item", {}).get("image_key")
-    if not image_key or image_key == "manual":
+    if not image_key or image_key == "manual" or retention.expired(resp["Item"]):
         return Response(
             status_code=404,
             content_type="application/json",
@@ -351,8 +353,8 @@ def manual_entry() -> Dict[str, Any]:
         return Response(status_code=400, content_type="application/json",
                         body='{"error":"Invalid plate"}')
 
-    # Generate a unique job_id for manual entries
-    job_id = f"manual/{int(time.time())}"
+    entered = int(time.time())
+    job_id = f"manual/{entered}"
 
     u = lookup_result(plate)
 
@@ -361,7 +363,8 @@ def manual_entry() -> Dict[str, Any]:
         "sk": f"job#{job_id}",
         "plate": plate,
         "result": u,
-        "timestamp": int(time.time()),
+        "timestamp": entered,
+        retention.TTL: retention.expiration(entered),
         "image_key": "manual",
     }
     try:
@@ -470,6 +473,7 @@ def handle_s3_event(detail: Dict[str, Any], client=None) -> None:
     job = {"user_email": user, "sk": f"job#{key}"}
     claimed = int(time.time())
     item = {**job, "image_key": key, "timestamp": claimed, "plate": None,
+            retention.TTL: retention.expiration(retention.scan_time(job["sk"], claimed)),
             "source_etag": etag, "processing": True, "result": "Processing"}
     try:
         # Take over a claim left by an attempt that died, but never one still in progress.

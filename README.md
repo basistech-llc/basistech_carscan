@@ -328,3 +328,22 @@ and `GOOGLE_CLOUD_PROJECT` to the target project ID. ADC uses Lambda's temporary
 function. Allow outbound HTTPS to Google STS, IAM Credentials and the model API.
 Verify from the actual Lambda role with an approved test image and confirm an
 unrelated role cannot impersonate the service account before rollout.
+
+## Scan retention
+
+Manual and photo scans expire five calendar years after entry or upload in UTC.
+February 29 becomes February 28 at the same time. DynamoDB TTL uses numeric
+epoch seconds in `expires_at` on `cala-garage-scans`. The original job key
+anchors retries. History, status and image links exclude expired scans while
+DynamoDB deletion is pending. Roster and usage data have no scan TTL.
+
+With Basis SSO, run `make AWS_REGION=us-east-2 scan-retention` to preview
+legacy rows. Review invalid and overdue counts before running
+`make AWS_REGION=us-east-2 scan-retention ARGS=--apply`. This fills only
+missing future expirations, conditional on an unchanged timestamp. Review
+overdue or invalid records separately. Repeat after deploying the writer to
+catch intervening scans. Verify TTL is enabled on `expires_at` separately.
+
+S3 expires uploads after 365 days, so older history can outlive its photo.
+Deleting a scan manually removes its linked image and history sooner.
+Scan retention does not manage independent dataset copies.
