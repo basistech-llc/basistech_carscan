@@ -9,6 +9,21 @@ from app.main import workspace_email, lambda_handler
 from tools import audit_log
 
 
+def test_token_outage_is_distinct_from_rejected_grant(fake_idp_server, monkeypatch):
+    cfg = oidc.load_openid_config(fake_idp_server["discovery"], client_id="test", redirect_uri="https://example.org/")
+    cfg.update(hmac_secret="super-secret-hmac", secret_key="test")
+    monkeypatch.setattr(oidc, "get_oidc_config", lambda: cfg)
+    for code, status in (("unavailable", 503), ("rejected", 400)):
+        url, _ = oidc.build_oidc_authorization_url_stateless(openid_config=cfg)
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["state"][0]
+        event = http_event("GET", "/auth/callback")
+        event["queryStringParameters"] = {"code": code, "state": state}
+        response = lambda_handler(event, {})
+        assert response["statusCode"] == status and not response.get("cookies")
+        if status == 503:
+            assert "Google is not available" in response["body"] and response["headers"]["Cache-Control"] == "no-store"
+
+
 def test_end_to_end_oidc_stateless(fake_idp_server, monkeypatch):
     """End-to-end OIDC flow: build auth URL, simulate IdP redirect, exchange code and verify claims."""
     cfg = oidc.load_openid_config(

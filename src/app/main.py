@@ -46,12 +46,12 @@ def load_cookie_signer():
     """Return None while Google's sign-in configuration cannot be reached."""
     try:
         return URLSafeTimedSerializer(secret_key=oidc_module.get_oidc_config_hash(), salt=COOKIE_SALT)
-    except requests.RequestException as exc:
+    except (requests.RequestException, oidc_module.ProviderUnavailable) as exc:
         logger.error("Google sign-in configuration unavailable (%s)", type(exc).__name__)
         return None
 
 
-_cookie_signer = load_cookie_signer()
+_cookie_signer = None  # Background events never need OIDC discovery.
 GOOGLE_UNAVAILABLE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CarScan</title></head>
@@ -184,10 +184,10 @@ def auth_callback() -> Response:
         )
         email = workspace_email(result["claims"])
     except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("OIDC callback failed")
+        logger.error("OIDC callback failed (%s)", type(exc).__name__)
         Event(action="login", actor=None, outcome="failed").write(dynamodb)
-        if isinstance(exc, (requests.ConnectionError, requests.Timeout, jwt.PyJWKClientConnectionError)):
-            return Response(status_code=503, content_type=content_types.TEXT_HTML, body=GOOGLE_UNAVAILABLE)
+        if isinstance(exc, (requests.RequestException, oidc_module.ProviderUnavailable, jwt.PyJWKClientConnectionError)):
+            return Response(status_code=503, content_type=content_types.TEXT_HTML, headers=NO_STORE, body=GOOGLE_UNAVAILABLE)
         return Response(
             status_code=400,
             content_type=content_types.APPLICATION_JSON,
@@ -208,7 +208,6 @@ def auth_callback() -> Response:
         same_site=SameSite.LAX_MODE,
         secure=True,
     )
-    logger.info("auth_callback success email=%s redirect=/", email)
     return Response(
         status_code=302,
         headers={"Location": "/"},

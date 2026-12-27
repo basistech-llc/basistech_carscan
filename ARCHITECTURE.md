@@ -55,7 +55,7 @@ to `refresh_carscan`, and everything else to the HTTP router.
 | `GET /api/history` | Yes | The signed-in user's scans |
 | `DELETE /api/scan` | Yes | Delete one scan and its photo |
 | `GET /api/image-url` | Yes | Temporary link to a scan photo |
-| `GET /api/all-plates` | Yes | Roster plates and names, with the refresh time |
+| `GET` or `POST /api/all-plates` | Yes | Roster plates and names, optionally filtered by a POSTed query, with the refresh time |
 | `POST /api/manual` | Yes | Look up a typed plate |
 | `GET /api/usage?period=30d\|6m` | Yes | Gemini calls and estimated cost |
 
@@ -81,8 +81,9 @@ drops everything else, and accepts 1 to 10 characters.
 - The scanner prefers the rear camera. A device without a camera shows only
   library upload and manual entry. Blocked, busy and other camera failures
   each show their own message in the page.
-- If the camera stopped while CarScan was in the background, the page reloads
-  when it returns to the foreground.
+- If the camera stopped in the background, CarScan reloads on return. During
+  photo selection, manual entry or a scan it restarts just the camera so the
+  user keeps their work.
 - The roster and usage tables scroll sideways on narrow screens. The roster's
   heading row stays in view.
 - A photo that cannot be shown reads "Not available". S3 deletes photos after
@@ -97,8 +98,8 @@ drops everything else, and accepts 1 to 10 characters.
 | Bad Brivo record | Missing fields become empty. Records without a usable ID or detail are skipped and logged without personal data |
 | Roster loses over half its cars | The refresh is rejected and the saved roster stays. After checking Brivo, an operator can accept it with `make brivo-refresh ARGS=--accept-smaller` |
 | No successful refresh for three days | A red banner on every tab gives the date of the last update |
-| Gemini | Up to three retries, one second apart, within 50 seconds overall. Requests that Google rejects as invalid or unauthorized are not retried. Every attempt is recorded as usage |
-| Google sign-in unreachable | Pages say that Google is not available. Scheduled and upload events still run |
+| Gemini | Temporary transport and service failures get up to three retries, one second apart. A 50-second budget from the job claim limits request timeouts and whether another attempt can start. Each attempt records usage when DynamoDB is available |
+| Google sign-in unavailable | HTTP requests initialize sign-in on demand. Discovery outages and temporary token or key service failures return a 503 page. Scheduled and upload events skip sign-in entirely |
 | Google price list | Previous prices stay in use |
 
 A refresh reads each Brivo user separately and takes about three minutes. The
@@ -134,7 +135,8 @@ contains the Brivo credentials.
   its secret signs everyone out. Changing `pricing_api_key` does not.
 - `state` and the cookie use `itsdangerous` rather than JWT because it handles
   signing and expiry directly.
-- Photos and names are private. Logs exclude them.
+- Application logs omit photo contents, scan results and sign-in email addresses.
+  The separate audit table records actors and lookups.
 
 ## Deployment
 

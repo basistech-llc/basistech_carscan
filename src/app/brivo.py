@@ -10,6 +10,7 @@ from getpass import getpass
 from typing import Final
 import logging
 import os
+import re
 import shlex
 import sys
 import tomllib
@@ -178,10 +179,12 @@ class BrivoClient:
             if exc.response.status_code == 404:
                 return False  # Deleted since the page was read.
             raise
-        if not isinstance(detail, dict) or str(detail.get("id")) != str(user["id"]):
+        if not isinstance(detail, dict) or clean_text(detail.get("id")) != clean_text(user["id"]):
             return False
-        fields = detail.get(CUSTOM_FIELDS)
-        for field in fields if isinstance(fields, list) else []:
+        fields = detail.get(CUSTOM_FIELDS) or []
+        if not isinstance(fields, list):
+            return False
+        for field in fields:
             if isinstance(field, dict) and field.get("fieldName") in PLATE_FIELDS:
                 user[field["fieldName"]] = field.get("value")
         return True
@@ -233,7 +236,7 @@ def get_all_users(pageSize=100, expand=False, *, credentials=None, progress=None
                         progress(f"Fetching custom fields for user {index} of {target}")
                     # Avoid bursts of individual requests to the Brivo gateway.
                     time.sleep(0.25)
-                    if (not isinstance(user, dict) or user.get("id") is None
+                    if (not isinstance(user, dict) or not re.fullmatch(r"[A-Za-z0-9_-]+", clean_text(user.get("id")))
                             or not client.load_registrations(user)):
                         logger.warning("Ignoring unusable Brivo record %s of the directory", index)
                         continue

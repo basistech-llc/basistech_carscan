@@ -164,3 +164,12 @@ def test_roster_refresh_order(tmp_path, desktop_table, capsys):
     out = capsys.readouterr().out
     assert out.index("Local roster verified") < out.index("Writing the same roster") < out.index("Remote roster verified")
     assert "PRIVATE" not in out and "Nobody" not in out
+    before = [{"plate": f"TST{n}"} for n in range(3)]
+    remote.put_item(Item={**key, "plates": before})
+    for candidate, override in (([{"plate": "???"}], True), ([{"plate": "ONE"}], False)):
+        with pytest.raises(brivo_refresh.RosterError):
+            brivo_refresh.publish(candidate, desktop_table, remote, export, accept_smaller=override)
+        assert desktop_table.get_item(Key=key)["Item"]["plates"] == json.loads(export.read_text()) == rows
+        assert remote.get_item(Key=key)["Item"]["plates"] == before
+    brivo_refresh.publish(rows, desktop_table, remote, export, accept_smaller=True)
+    assert remote.get_item(Key=key)["Item"]["plates"] == rows

@@ -108,13 +108,27 @@ function cameraStopped({ muted = false } = {}) {
 }
 
 const CAMERA_RESUME_MS = 1000;
+let resumeTimer;
+let choosingPhoto = false;
+
+function recoverCamera() {
+  // A native photo picker may background the page before it delivers the file.
+  if (!choosingPhoto && !scanController && !document.getElementById('manual-plate')?.value) {
+    window.location.reload();
+    return;
+  }
+  video.srcObject?.getTracks().forEach(track => track.stop());
+  video.srcObject = null;
+  initCamera();
+}
 
 /** Reload on return to the foreground, allowing a silenced camera a moment to resume. */
 function checkCameraOnReturn() {
+  clearTimeout(resumeTimer);
   if (document.visibilityState !== 'visible') return;
-  if (cameraStopped()) return window.location.reload();
-  setTimeout(() => {
-    if (document.visibilityState === 'visible' && cameraStopped({ muted: true })) window.location.reload();
+  if (cameraStopped()) return recoverCamera();
+  resumeTimer = setTimeout(() => {
+    if (document.visibilityState === 'visible' && cameraStopped({ muted: true })) recoverCamera();
   }, CAMERA_RESUME_MS);
 }
 document.addEventListener('visibilitychange', checkCameraOnReturn);
@@ -288,7 +302,7 @@ function stampCameraFrame(ctx, capturedAt) {
 // Used in HTML: onclick="captureAndScan()"
 async function captureAndScan() {
   const controller = beginScan();
-  if (cameraStopped()) {
+  if (cameraStopped({ muted: true })) {
     showResult("Camera stopped", "Restarting it. Try again when the preview appears.", false);
     initCamera();
     return;
@@ -349,7 +363,10 @@ function goLive() {
 (function setupLibraryUpload() {
   const input = document.getElementById('library-input');
   if (!input) return;
+  input.addEventListener('click', () => { choosingPhoto = true; });
+  input.addEventListener('cancel', () => { choosingPhoto = false; });
   input.addEventListener('change', function () {
+    choosingPhoto = false;
     const file = input.files && input.files[0];
     if (file && file.type.startsWith('image/')) {
       uploadFromLibrary(file);
@@ -432,7 +449,6 @@ function showPlate(data) {
 }
 
 function showResult(title, subtitle, isSuccess) {
-  console.log(`showResult(${title},${subtitle},${isSuccess});`);
   const box = document.getElementById('result-display');
   box.className = 'result-box';
   if (isSuccess === true) box.classList.add('success');
@@ -457,10 +473,13 @@ function formatResultDisplay(result) {
   return String(result);
 }
 
-/** Show image modal from presigned URL. Called from onclick in history list. */
+let photoRequest = 0;
+
+/** Keep the preview and Delete action tied to the most recent selection. */
 // eslint-disable-next-line no-unused-vars
 async function showImageModal(imageKey) {
   if (imageKey === 'manual') return;
+  const request = ++photoRequest;
   const sk = `job#${imageKey}`;
   const modal = document.getElementById('image-modal');
   const img = document.getElementById('image-modal-img');
@@ -472,11 +491,13 @@ async function showImageModal(imageKey) {
     const res = await apiCall(`api/image-url?key=${encodeURIComponent(imageKey)}`);
     if (!res.ok) throw new Error('Photo unavailable');
     const { url } = await res.json();
+    if (request !== photoRequest) return;
     // S3 removes photos after a year, before their history expires.
     img.onerror = () => showPhoto(false);
     showPhoto(true);
     img.src = url;
   } catch {
+    if (request !== photoRequest) return;
     showPhoto(false);
   }
   if (deleteBtn) {
@@ -487,6 +508,7 @@ async function showImageModal(imageKey) {
 
 /** Close image modal. Called from onclick. */
 function closeImageModal() {
+  photoRequest++;
   const modal = document.getElementById('image-modal');
   const img = document.getElementById('image-modal-img');
   if (modal) modal.classList.add('hidden');

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from threading import Thread
 import time
-from datetime import datetime, timezone
+from uuid import uuid4
 
 from boto3.dynamodb.conditions import Key
 from google.genai import errors
@@ -20,7 +20,7 @@ import requests
 
 import conftest as conftest_module
 from conftest import http_event
-from test_carscan import delete_usage, fake_gemini
+from test_carscan import fake_gemini
 from app import brivo, carscan, main, plates, usage
 from app.carscan import table
 
@@ -62,7 +62,7 @@ def waits(monkeypatch):
 def test_bad_records_are_repaired_or_ignored():
     rows = [car(1, firstName=None), car(2, lastName=None), car(3, firstName=None, lastName=None),
             car(4, firstName=7), {"id": 5, "plate": "TST005"}, car(6, plate=None), {"id": 7}, None, "text",
-            car(8, plate=12345)]
+            car(8, plate=12345), car(9, plate=True), car(10, plate=["XYZ"])]
     assert carscan.canonicalize_brivo_plates(rows) == [
         {"plate": "12345", "name": "Pat Doe"}, {"plate": "TST001", "name": "Doe"},
         {"plate": "TST002", "name": "Pat"}, {"plate": "TST003", "name": "Name missing"},
@@ -82,6 +82,23 @@ def test_refresh_rejects_losing_over_half_the_cars(saved_roster, monkeypatch, ca
         with pytest.raises(plates.RosterError):
             carscan.save_all_plates()
         assert stored() == before
+
+
+def test_refresh_cannot_overwrite_an_intervening_roster(saved_roster):
+    saved_roster([car(1)])
+    previous = table.get_item(Key=KEY, ConsistentRead=True)["Item"]
+    saved_roster([car(2), car(3), car(4)])
+    with pytest.raises(plates.RosterError, match="changed"):
+        plates.replace_roster(table, previous, previous)
+    assert stored() == [car(2), car(3), car(4)]
+
+
+def test_unusable_timestamp_keeps_scanner_and_lookup_available(saved_roster, api_event):
+    table.put_item(Item={**KEY, "plates": [car(1)], "timestamp": "unknown"})
+    response = main.lambda_handler(http_event("GET", "/", api_event["headers"]), None)
+    assert response["statusCode"] == 200 and "update time is unknown" in response["body"]
+    assert carscan.lookup_result("TST001") == "Pat Doe"
+    assert carscan.roster_snapshot()[1] is None
 
 
 def test_banner_appears_after_three_days(saved_roster, api_event):
@@ -159,9 +176,9 @@ def test_download_skips_unusable_users(brivo_server, waits):
     """Deleted, mismatched and malformed users must not end the refresh."""
     replies, _ = brivo_server
     users = [{"id": 1, "firstName": None, "lastName": "Doe"}, {"id": 2}, {"id": 3}, {"firstName": "No ID"}, None,
-             {"id": 6}]
+             {"id": 6}, {"id": ""}, {"id": []}, {"id": True}]
     good = [None, "text", {"value": "no name"}, {"fieldName": brivo.PLATE_FIELD, "value": 12345}]
-    replies += [(200, {"access_token": "t"}), (200, {"count": 6, "data": users}),
+    replies += [(200, {"access_token": "t"}), (200, {"count": len(users), "data": users}),
                 (200, {"id": 1, "customFields": good}), (404, {}), (200, {"id": 99, "customFields": good}),
                 (200, {"id": 6, "customFields": "bad"})]
     assert brivo.dump_all_plates(credentials=CREDENTIALS) == [
@@ -170,15 +187,16 @@ def test_download_skips_unusable_users(brivo_server, waits):
 
 
 @pytest.fixture
-def usage_rows():
-    """Remove the usage records that a test's Gemini attempts leave in the local table."""
-    started = "call#" + datetime.now(timezone.utc).isoformat()
-    yield
-    rows = table.query(KeyConditionExpression=Key("user_email").eq(usage.PARTITION) & Key("sk").gte(started),
-                       ConsistentRead=True)["Items"]
-    for row in rows:
-        if row["sk"].startswith("call#"):
-            table.delete_item(Key={"user_email": row["user_email"], "sk": row["sk"]})
+def usage_rows(monkeypatch):
+    """Check every metered attempt without deleting another process's usage records."""
+    monkeypatch.setattr(usage, "PARTITION", f"test#{uuid4().hex}")
+
+    def records():
+        return table.query(KeyConditionExpression=Key(usage.PK).eq(usage.PARTITION), ConsistentRead=True)["Items"]
+
+    yield records
+    for row in records():
+        table.delete_item(Key={usage.PK: usage.PARTITION, usage.SK: row[usage.SK]})
 
 
 READING = {"plate": "ABC123", "state": "MA", "readable": True}
@@ -190,7 +208,7 @@ def test_gemini_recovers_on_the_third_retry(waits, usage_rows):
         carscan.scan_upload(b"photo", item, client)
         assert len(sent) == 4
     assert item["plate"] == "ABC123" and waits == [1, 1, 1]
-    assert len(delete_usage("retry-ok")) == 1
+    assert [row["outcome"] for row in usage_rows()] == ["ServerError", "ClientError", "ServerError", "ok"]
 
 
 @pytest.mark.parametrize("status, attempts", [(503, 4), (403, 1)])
@@ -200,13 +218,48 @@ def test_gemini_failure_is_bounded(waits, usage_rows, status, attempts):
             carscan.scan_upload(b"photo", {}, client)
         assert len(sent) == attempts
     assert waits == [1] * (attempts - 1)
+    assert len(usage_rows()) == attempts
 
 
-def test_gemini_retries_stop_before_the_claim_expires(monkeypatch, waits, usage_rows):
+def test_invalid_gemini_reading_is_metered_once(waits, usage_rows):
+    with fake_gemini({**READING, "plate": "??"}, "invalid-reading") as (client, sent):
+        with pytest.raises(ValueError):
+            carscan.scan_upload(b"photo", {}, client)
+    assert len(sent) == 1 and not waits
+    record, = usage_rows()
+    assert record["outcome"] == "ValidationError" and record["prompt"] == 120
+
+
+def test_slow_metering_exhausts_retry_budget(monkeypatch, usage_rows):
+    clock = [0.0]
+    original = carscan.save_call
+    attempts = []
+
+    def delayed_save(call):
+        original(call)
+        clock[0] += 5
+
+    def fail(_call, timeout):
+        attempts.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(carscan, "save_call", delayed_save)
+    with pytest.raises(TimeoutError):
+        carscan.read_plate(fail, usage.Rates(), deadline=4)
+    assert attempts == [4000]
+
+
+def test_gemini_retries_stop_before_the_claim_expires(monkeypatch, usage_rows):
     """Slow failures must not run past the point where another delivery takes over."""
     clock = [0.0]
     limits = []
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def advance(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(time, "sleep", advance)
 
     def slow(_call, timeout):
         limits.append(timeout)
@@ -215,13 +268,14 @@ def test_gemini_retries_stop_before_the_claim_expires(monkeypatch, waits, usage_
 
     with pytest.raises(TimeoutError):
         carscan.read_plate(slow, usage.Rates())
-    assert limits == [35000, 15000] and clock[0] < carscan.SCAN_TIMEOUT_SECONDS
+    assert limits == [35000, 14000] and clock[0] == 50
 
 
 @pytest.mark.parametrize("body, plate", [
     ('{"plate": " tst-0.0*1 "}', "TST001"), ('{"plate": 12345}', "12345"), ('{"plate": "TST\\u00e9001"}', "TST001"),
     ('{"plate": "--"}', None), ('{"plate": null}', None), ('{"plate": "ABCDEFGHIJK"}', None), ("{}", None),
-    ("[]", None), ("not json", None), ("", None), (None, None)])
+    ('{"plate": true}', None), ('{"plate": ["TST001"]}', None), ('{"plate": {"a": 1}}', None),
+    ('{"plate": 12.34}', None), ("[]", None), ("not json", None), ("", None), (None, None)])
 def test_manual_entry_extracts_letters_and_numbers(body, plate):
     user = "manual-test@basistech.com"
     event = http_event("POST", "/api/manual", {"Cookie": f"user_session={conftest_module.signed_user_session(user)}"})
@@ -252,13 +306,23 @@ class Secrets:
         return {"SecretString": json.dumps({"client_id": "a", "client_secret": "b", "redirect_uri": "c"})}
 real = boto3.client
 boto3.client = lambda name, **kw: Secrets() if name == "secretsmanager" else real(name, **kw)
-def down(*_, **__): raise requests.ConnectionError("down")
+calls = []
+def down(*_, **__):
+    calls.append(1)
+    raise requests.ConnectionError("down")
 requests.get = down
 from app import main
 event = {"version": "2.0", "rawPath": "/", "headers": {}, "requestContext": {"stage": "$default",
          "http": {"method": "GET", "path": "/"}}}
-page = main.lambda_handler(event, None)
 warm = main.lambda_handler({"source": "aws.events"}, None)
+assert not calls
+page = main.lambda_handler(event, None)
+assert len(calls) == 1
+class Incomplete:
+    def raise_for_status(self): pass
+    def json(self): return {"issuer": "x"}
+requests.get = lambda *_, **__: Incomplete()
+assert main.lambda_handler(event, None)["statusCode"] == 503
 class Found:
     def raise_for_status(self): pass
     def json(self): return dict.fromkeys(("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"), "x")

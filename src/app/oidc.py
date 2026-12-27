@@ -34,6 +34,12 @@ LOGGER = Logger(child=True)
 
 # Default Google OIDC discovery URL if not provided in secret
 GOOGLE_OIDC_DISCOVERY = "https://accounts.google.com/.well-known/openid-configuration"
+OIDC_TIMEOUT = 5
+DISCOVERY_FIELDS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
+
+
+class ProviderUnavailable(RuntimeError):
+    """The identity provider could not complete a request."""
 
 
 def _normalize_google_secret(payload: dict) -> dict:
@@ -112,17 +118,12 @@ def _state_serializer(secret_key: str) -> URLSafeTimedSerializer:
 
 def load_openid_config(discovery_url: str, *, client_id: str, redirect_uri: str) -> dict:
     """Fetch the contents of the discovery URL and create the openid config"""
-    r = requests.get(discovery_url, timeout=5)
+    r = requests.get(discovery_url, timeout=OIDC_TIMEOUT)
     r.raise_for_status()
     d = r.json()
-    return {
-        "issuer": d["issuer"],
-        "authorization_endpoint": d["authorization_endpoint"],  # e.g. https://login.harvard.edu/oauth2/v1/authorize
-        "token_endpoint": d["token_endpoint"],
-        "jwks_uri": d["jwks_uri"],
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-    }
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k].strip() for k in DISCOVERY_FIELDS):
+        raise ProviderUnavailable("Incomplete OIDC discovery document")
+    return {**{key: d[key] for key in DISCOVERY_FIELDS}, "client_id": client_id, "redirect_uri": redirect_uri}
 
 
 # -------- Function #1: Build Authorization URL (stateless) --------
@@ -219,18 +220,20 @@ def handle_oidc_redirect_stateless(
         "client_secret": client_secret,
         "code_verifier": code_verifier,  # binds the code to our request
     }
-    resp = requests.post(token_endpoint, data=data, timeout=15)
+    resp = requests.post(token_endpoint, data=data, timeout=OIDC_TIMEOUT)
+    if resp.status_code in (408, 429) or resp.status_code >= 500:
+        raise ProviderUnavailable(f"Token endpoint error {resp.status_code}")
     if resp.status_code != 200:
-        raise RuntimeError(f"Token endpoint error {resp.status_code}: {resp.text}")
+        raise RuntimeError(f"Token endpoint error {resp.status_code}")
     token_set = resp.json()
 
-    id_token = token_set.get("id_token")
+    id_token = token_set.get("id_token") if isinstance(token_set, dict) else None
     if not id_token:
-        raise RuntimeError("No id_token in token response.")
+        raise ProviderUnavailable("No id_token in token response.")
     access_token = token_set.get("access_token")
 
     # 4) Verify ID token (sig, iss, aud) and nonce
-    jwk_client = jwt.PyJWKClient(jwks_uri)
+    jwk_client = jwt.PyJWKClient(jwks_uri, timeout=OIDC_TIMEOUT)
     signing_key = jwk_client.get_signing_key_from_jwt(id_token)
     claims = jwt.decode(
         id_token,

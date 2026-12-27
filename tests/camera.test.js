@@ -404,7 +404,29 @@ test('a camera that ended in the background reloads only on return', async () =>
   page.dom.window.close();
 });
 
-test('an ended camera is restarted instead of scanning its last frame', async () => {
+test('camera recovery preserves a picker selection and an unfinished manual entry', async () => {
+  const tracks = [];
+  const page = await openPage({ camera: async () => {
+    tracks.push(track());
+    return streamOf(tracks.at(-1));
+  } });
+  const { document, Event } = page.dom.window;
+  const picker = page.get('library-input');
+  picker.click();
+  tracks[0].readyState = 'ended';
+  document.dispatchEvent(new Event('visibilitychange'));
+  await pause(20);
+  assert.deepEqual([tracks.length, page.reloads], [2, 0]);
+  picker.dispatchEvent(new Event('cancel'));
+  page.get('manual-plate').value = 'ABC';
+  tracks[1].readyState = 'ended';
+  document.dispatchEvent(new Event('visibilitychange'));
+  await pause(20);
+  assert.deepEqual([tracks.length, page.reloads, page.get('manual-plate').value], [3, 0, 'ABC']);
+  page.dom.window.close();
+});
+
+test('an ended or muted camera is restarted instead of scanning its last frame', async () => {
   const items = [];
   const sent = [];
   const page = await openPage({
@@ -416,6 +438,10 @@ test('an ended camera is restarted instead of scanning its last frame', async ()
   await pause(20); // Let the replacement camera open before the page closes.
   assert.equal(page.get('result-name').innerText, 'Camera stopped');
   assert.deepEqual([sent.length, items.length], [0, 2]);
+  items[1].muted = true;
+  await page.dom.window.captureAndScan();
+  await pause(20);
+  assert.deepEqual([sent.length, items.length], [0, 3]);
   page.dom.window.close();
 });
 
@@ -440,6 +466,30 @@ test('Return submits a manual plate and a rejected plate shows the reason', asyn
   assert.deepEqual([page.get('result-name').innerText, page.get('result-details').innerText], ['Invalid plate', 'Enter letters']);
   assert.deepEqual([sent, page.reloads], [['tst 001', 'tst 001'], 0]);
   page.dom.window.close();
+});
+
+test('a late missing photo cannot replace the current preview or its delete target', async () => {
+  let finish, deleted;
+  const page = await openPage({ fetch: (url, options) => {
+    if (url.includes('old.jpg')) return new Promise(resolve => { finish = resolve; });
+    if (options.method === 'DELETE') deleted = new URL(url).searchParams.get('sk');
+    return reply(url.includes('history') ? [] : { url: 'http://localhost/new.jpg' });
+  } });
+  const { window } = page.dom;
+  const late = window.showImageModal('uploads/old.jpg');
+  await window.showImageModal('uploads/new.jpg');
+  finish(await reply({}, 404));
+  await late;
+  assert.equal(page.get('image-modal-missing').hidden, true);
+  page.get('image-modal-delete-btn').click();
+  await pause(20);
+  assert.equal(deleted, 'job#uploads/new.jpg');
+  const pending = window.showImageModal('uploads/old.jpg');
+  window.closeImageModal();
+  finish(await reply({}, 404));
+  await pending;
+  assert.ok(page.get('image-modal').classList.contains('hidden'));
+  window.close();
 });
 
 test('a missing photo reads Not available', async () => {

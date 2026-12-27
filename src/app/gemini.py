@@ -1,14 +1,17 @@
 # Shared Gemini recognition for desktop and Lambda.
 # Normalize optional roster hints without forwarding names or other fields.
-# Use Google application default credentials for one Vertex request per photo.
+# Use Google application default credentials for one Vertex request per attempt.
 # Capture latency and billable token metadata even if response validation fails.
 # Validate the observed plate and state independently of the local roster.
 import re
 import time
 
 import google.auth
+from google.auth.exceptions import TransportError
 from google import genai
 from google.genai import types
+import httpx2
+import requests
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 from .plates import parse_plates
@@ -69,6 +72,14 @@ def normalize(rows: list[Hint]) -> tuple[list[Hint], int]:
 
 def prompt_for(hints: list[Hint]) -> str:
     return PROMPT + TypeAdapter(list[Hint]).dump_json(hints, exclude_none=True).decode()
+
+
+def transient_failure(exc: Exception) -> bool:
+    """Retry transport outages and temporary Vertex responses only."""
+    if isinstance(exc, genai.errors.APIError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    return isinstance(exc, (TimeoutError, TransportError, requests.Timeout, requests.ConnectionError,
+                            httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError))
 
 
 def client_for(project: str, timeout: int) -> genai.Client:

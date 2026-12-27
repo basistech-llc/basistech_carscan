@@ -168,12 +168,14 @@ and page count without printing credentials, names or plate numbers.
    for a large directory. The CLI prints progress every ten users. An error,
    a count mismatch or an empty roster stops the refresh before either write.
    So does losing more than half of the cars in the AWS roster. If Brivo is
-   correct, run `make brivo-refresh ARGS=--accept-smaller`.
+   correct, run `make brivo-refresh ARGS=--accept-smaller`. This still requires
+   at least one usable plate after parsing.
 3. Write and verify the roster in DynamoDB Local on port 18430, then replace
    the private `all_plates.json` export.
 4. Write and verify the same roster in the Basis `cala-garage-scans` table.
-   Only the roster item changes. A local error stops this step. If the remote
-   step fails, the local update remains. Rerun to refresh both.
+   Only the roster item changes. A local error stops this step. If another
+   refresh changed the live roster after the size check, the write stops.
+   On any remote failure the local update remains. Rerun to refresh both.
 
 The older `make store-and-write-plates` name runs the same command. The
 scheduled Lambda refresh continues to update only AWS. The shared function
@@ -201,6 +203,11 @@ delivery from resubmitting the same upload. If an attempt dies, a redelivery
 after 60 seconds takes over the job and sends the photo again. Failed scans and unreadable
 photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
+
+Temporary Gemini errors can trigger three retries one second apart. The
+50-second retry budget starts when Lambda claims the job and includes setup
+and usage writes. It limits each request timeout and stops new attempts.
+
 A failed or empty refresh leaves the saved roster intact, as does one that
 loses more than half of the cars. A red banner appears when the roster is more
 than three days old. A unique exact match

@@ -15,7 +15,6 @@ import socket
 import threading
 import time
 import urllib.request
-from unittest.mock import patch
 from urllib.parse import parse_qsl, urlparse
 
 from itsdangerous import TimestampSigner, URLSafeTimedSerializer
@@ -267,6 +266,8 @@ def _make_fake_idp_app(hmac_secret: str, base_url: str):
         code_verifier = request.form.get("code_verifier")
         if not code or not code_verifier:
             return {"error": "missing code/state/code_verifier"}, 400
+        if code == "unavailable":
+            return {"error": "temporarily_unavailable"}, 503
         stored = code_store.get(code)
         if not stored:
             return {"error": "invalid code"}, 400
@@ -347,14 +348,14 @@ def set_test_env_vars(monkeypatch):
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
 
-# Cookie signer secret used in tests. main.py uses oidc.get_oidc_config_hash() in production;
-# we patch that when loading main so the app's cookie signer uses this value and test cookies verify.
+# Use a local signer so HTTP tests never need the production Google secret.
 _TEST_COOKIE_SECRET = "hardcoded-secret-changeme"
 
-# Load app.main with get_oidc_config_hash patched so _cookie_signer is created with _TEST_COOKIE_SECRET.
-# This must run before any test imports app.main (conftest loads first).
-with patch("app.oidc.get_oidc_config_hash", return_value=_TEST_COOKIE_SECRET):
-    import app.main as _app_main  # noqa: E402, F401
+
+@pytest.fixture(autouse=True)
+def local_signer(monkeypatch):
+    signer = URLSafeTimedSerializer(secret_key=_TEST_COOKIE_SECRET, salt=COOKIE_SALT)
+    monkeypatch.setattr("app.main._cookie_signer", signer)
 
 
 def signed_user_session(email: str, age: int = 0) -> str:
