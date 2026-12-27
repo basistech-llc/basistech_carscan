@@ -3,6 +3,7 @@
 # Download once, then verify DynamoDB Local and replace the private JSON export.
 # Only after local success publish that same snapshot to the Basis table.
 # Print stages and counts without exposing credentials or employee records.
+import argparse
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,24 +15,28 @@ from botocore.exceptions import ClientError
 import requests
 
 from src.app import brivo
+from src.app.plates import ROSTER_KEY as KEY, ROWS, STAMP, RosterError, car_count, replace_roster, require_similar_size
 from tools.local_db import local_db
 
 TABLE = "cala-garage-scans"
-KEY = {"user_email": "plates", "sk": "plates"}
 
 
-def store(table, item):
-    table.put_item(Item=item)
+def verify(table, item):
     if table.get_item(Key=KEY, ConsistentRead=True).get("Item") != item:
         raise RuntimeError("Read-back verification failed")
 
 
-def publish(plates, local, remote, export):
-    if not any(str(row.get("plate") or "").strip() for row in plates):
-        raise ValueError("No usable plates")
-    item = {**KEY, "plates": plates, "timestamp": int(time.time())}
+def publish(plates, local, remote, export, accept_smaller=False):
+    previous = remote.get_item(Key=KEY, ConsistentRead=True).get("Item", {})
+    before, current = car_count(previous.get(ROWS, [])), car_count(plates)
+    print(f"Cars: {before} in the live roster, {current} from Brivo")
+    if current and current * 2 < before and not accept_smaller:
+        print("Check Brivo. If this is correct, run make brivo-refresh ARGS=--accept-smaller")
+    require_similar_size(before, current, accept_smaller=accept_smaller)
+    item = {**KEY, ROWS: plates, STAMP: int(time.time())}
     print(f"Writing {len(plates)} roster entries to DynamoDB Local on port 18430")
-    store(local, item)
+    local.put_item(Item=item)
+    verify(local, item)
     with NamedTemporaryFile("w", encoding="utf-8", dir=export.parent, delete_on_close=False) as stream:
         json.dump(plates, stream, indent=2)
         stream.write("\n")
@@ -39,11 +44,16 @@ def publish(plates, local, remote, export):
         Path(stream.name).replace(export)
     print(f"Local roster verified and {export} updated")
     print(f"Writing the same roster to Basis DynamoDB in us-east-2 ({TABLE})")
-    store(remote, item)
+    replace_roster(remote, item, previous)
+    verify(remote, item)
     print(f"Remote roster verified. Done: {len(plates)} entries.")
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Refresh the local and live rosters from Brivo.")
+    parser.add_argument("--accept-smaller", action="store_true",
+                        help="publish even if the number of cars fell by more than half")
+    args = parser.parse_args()
     try:
         print("Checking Basis AWS identity in us-east-2")
         session = boto3.Session(profile_name="basistech", region_name="us-east-2")
@@ -64,7 +74,10 @@ def main():
         print("Opening DynamoDB Local")
         with local_db() as local:
             remote = session.resource("dynamodb", config=config).Table(TABLE)
-            publish(plates, local, remote, Path("all_plates.json"))
+            publish(plates, local, remote, Path("all_plates.json"), args.accept_smaller)
+    except RosterError as exc:
+        print(f"Refresh stopped. {exc}")
+        return 1
     except Exception as exc:  # Never echo raw API errors or secret values.
         reason = type(exc).__name__
         if isinstance(exc, ClientError):

@@ -1,15 +1,18 @@
 # Shared Gemini recognition for desktop and Lambda.
 # Normalize optional roster hints without forwarding names or other fields.
-# Use Google application default credentials for one Vertex request per photo.
+# Use Google application default credentials for one Vertex request per attempt.
 # Capture latency and billable token metadata even if response validation fails.
 # Validate the observed plate and state independently of the local roster.
 import re
 import time
 
 import google.auth
+from google.auth.exceptions import TransportError
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
+import httpx2
+import requests
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
 from .plates import parse_plates
 from .usage import Call, MODEL
@@ -29,6 +32,10 @@ A new plate is equally acceptable. Never complete, correct or infer any
 character or state from the roster alone. Roster (plate, optional state):
 """
 
+
+
+class UnusableAnswer(ValueError):
+    """Gemini replied, but with an incomplete or invalid reading."""
 
 
 class Hint(BaseModel):
@@ -71,6 +78,14 @@ def prompt_for(hints: list[Hint]) -> str:
     return PROMPT + TypeAdapter(list[Hint]).dump_json(hints, exclude_none=True).decode()
 
 
+def transient_failure(exc: Exception) -> bool:
+    """Retry transport outages, temporary Vertex responses and unusable answers, which can vary between calls."""
+    if isinstance(exc, genai.errors.APIError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    return isinstance(exc, (UnusableAnswer, TimeoutError, TransportError, requests.Timeout, requests.ConnectionError,
+                            httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError))
+
+
 def client_for(project: str, timeout: int) -> genai.Client:
     credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     return genai.Client(vertexai=True, project=project, location="global", credentials=credentials,
@@ -78,10 +93,14 @@ def client_for(project: str, timeout: int) -> genai.Client:
                             retry_options=types.HttpRetryOptions(attempts=1)))
 
 
-def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, thinking: str | None = None) -> Reading:
+# pylint: disable=too-many-arguments
+def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, thinking: str | None = None,
+              timeout: int | None = None) -> Reading:
     config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=Reading,
                                          thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
                                          automatic_continuation=False)
+    if timeout:
+        config.http_options = types.HttpOptions(timeout=timeout)
     if thinking:
         config.thinking_config = types.ThinkingConfig(thinking_level=types.ThinkingLevel(thinking))
     contents = [prompt, types.Part.from_bytes(data=photo, mime_type="image/jpeg")]
@@ -100,5 +119,8 @@ def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, th
         if usage.traffic_type in (None, types.TrafficType.ON_DEMAND):
             call.price()
     if not response.candidates or response.candidates[0].finish_reason != types.FinishReason.STOP:
-        raise ValueError("Incomplete response")
-    return Reading.model_validate_json(response.text or "")
+        raise UnusableAnswer("Incomplete response")
+    try:
+        return Reading.model_validate_json(response.text or "")
+    except ValidationError as exc:
+        raise UnusableAnswer("Invalid reading") from exc

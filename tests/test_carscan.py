@@ -348,13 +348,20 @@ def test_plate_without_roster_match():
 
 
 @contextmanager
-def fake_gemini(reading, response_id):
-    """Yield a real SDK client and the request bodies its loopback server receives."""
+def fake_gemini(reading, response_id, statuses=()):
+    """Yield a real SDK client and the request bodies its loopback server receives.
+    Any statuses are returned as errors first, one per request."""
     requests = []
+    failures = list(statuses)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if failures:
+                self.send_response(failures.pop(0))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()

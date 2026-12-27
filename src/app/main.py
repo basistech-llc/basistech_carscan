@@ -14,13 +14,15 @@ import mimetypes
 from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler import APIGatewayHttpResolver, Response, content_types
 from aws_lambda_powertools.shared.cookies import Cookie, SameSite
+import jwt
 from pydantic import BaseModel
+import requests
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from .carscan import router as carscan_router, handle_s3_event
 from . import oidc as oidc_module
-from .carscan import refresh_carscan, dynamodb
+from .carscan import refresh_carscan, roster_warning, dynamodb
 from .audit import Event
 from .constants import ALLOWED_DOMAINS
 
@@ -38,10 +40,33 @@ jinja_env = Environment(loader=FileSystemLoader(template_dir))
 # Changing COOKIE_SALT invalidates all existing session cookies (one-time logout everyone).
 COOKIE_SALT = "user_session_workspace_v1"
 COOKIE_MAX_AGE = 7 * 24 * 3600  # 7 days
-_cookie_signer = URLSafeTimedSerializer(
-    secret_key=oidc_module.get_oidc_config_hash(),
-    salt=COOKIE_SALT,
-)
+
+
+def load_cookie_signer():
+    """Return None while Google's sign-in configuration cannot be reached."""
+    try:
+        return URLSafeTimedSerializer(secret_key=oidc_module.get_oidc_config_hash(), salt=COOKIE_SALT)
+    except (requests.RequestException, oidc_module.ProviderUnavailable) as exc:
+        logger.error("Google sign-in configuration unavailable (%s)", type(exc).__name__)
+        return None
+
+
+_cookie_signer = None  # Uploads and refreshes never need OIDC discovery.
+
+
+def cookie_signer_ready() -> bool:
+    """Load the signer once per instance. Try again later if Google could not be reached."""
+    global _cookie_signer  # pylint: disable=global-statement
+    if _cookie_signer is None:
+        _cookie_signer = load_cookie_signer()
+    return _cookie_signer is not None
+
+
+GOOGLE_UNAVAILABLE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CarScan</title></head>
+<body><h1>Google is not available</h1><p>CarScan needs Google to sign in and read plates.
+<a href="/">Try again</a> in a few minutes.</p></body></html>"""
 
 
 def _parse_user_session_cookie_value(app_instance: APIGatewayHttpResolver) -> str | None:
@@ -124,7 +149,6 @@ def conditional_api_auth(app_instance: APIGatewayHttpResolver, next_middleware: 
     path = getattr(app_instance.current_event, "path", None) or getattr(
         app_instance.current_event, "raw_path", ""
     ) or "/"
-    logger.debug("conditional_api_auth path=%s requires_auth=%s", path, path.startswith("/api"))
     if path.startswith("/api"):
         return check_auth(app_instance, next_middleware)
     return next_middleware(app_instance)
@@ -169,9 +193,11 @@ def auth_callback() -> Response:
             callback_params=callback_params,
         )
         email = workspace_email(result["claims"])
-    except Exception:  # pylint: disable=broad-except
-        logger.exception("OIDC callback failed")
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("OIDC callback failed (%s)", exc if isinstance(exc, oidc_module.LoginError) else type(exc).__name__)
         Event(action="login", actor=None, outcome="failed").write(dynamodb)
+        if isinstance(exc, (requests.RequestException, oidc_module.ProviderUnavailable, jwt.PyJWKClientConnectionError)):
+            return Response(status_code=503, content_type=content_types.TEXT_HTML, headers=NO_STORE, body=GOOGLE_UNAVAILABLE)
         return Response(
             status_code=400,
             content_type=content_types.APPLICATION_JSON,
@@ -192,7 +218,6 @@ def auth_callback() -> Response:
         same_site=SameSite.LAX_MODE,
         secure=True,
     )
-    logger.info("auth_callback success email=%s redirect=/", email)
     return Response(
         status_code=302,
         headers={"Location": "/"},
@@ -220,7 +245,7 @@ def serve_index() -> Response:
     try:
         if has_cookie:
             template = jinja_env.get_template(template_name)
-            html = template.render(user_email=email)
+            html = template.render(user_email=email, roster_warning=roster_warning())
         else:
             template_path = Path(__file__).parent / "templates" / template_name
             with template_path.open("r", encoding="utf-8") as f:
@@ -228,6 +253,7 @@ def serve_index() -> Response:
         return Response(
             status_code=200,
             content_type=content_types.TEXT_HTML,
+            headers=NO_STORE,
             body=html,
         )
     except Exception as exc:  # pylint: disable=broad-except
@@ -321,7 +347,6 @@ def render_dynamic_template(template_name: str) -> Response:
 
 def get_dir_content(which, proxy: str):
     """Safely finds and reads static files from the /static folder."""
-    logger.error("get_dir_context(%s,%s)",which,proxy)
     base_dir = os.path.dirname(__file__)
 
     # Securely join and resolve the path to prevent directory traversal
@@ -350,7 +375,6 @@ def serve_static():
     """Serves CSS, JS, and Images from the static/ directory."""
     file_path = app.current_event.path.replace("/static/", "")
 
-    logger.error("serve_static(%s)",file_path)
     content, status_or_type = get_dir_content("static",file_path)
 
     if status_or_type == 403:
@@ -386,8 +410,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
     """
     _method = event.get("requestContext", {}).get("http", {}).get("method") or event.get("httpMethod")
     _path = event.get("requestContext", {}).get("http", {}).get("path") or event.get("rawPath") or event.get("path", "")
-    print(f"[DEBUG] lambda_handler: source={event.get('source')} method={_method} path={_path} pathParams={event.get('pathParameters')}")
-    logger.info("Request: method=%s path=%s", _method, _path)
+    if not _path.startswith("/static/"):
+        logger.info("Request: source=%s method=%s path=%s", event.get("source"), _method, _path)
 
     if event.get("source") == "aws.s3":
         detail = event.get("detail")
@@ -400,6 +424,10 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
     if event.get("source") == "aws.events":
         if event.get("task") == "refresh-carscan":
             return refresh_carscan()
+        cookie_signer_ready()  # A warm instance keeps serving signed-in users if Google then fails.
         return {"warmed": True}
 
+    if not cookie_signer_ready():
+        return {"statusCode": 503, "body": GOOGLE_UNAVAILABLE,
+                "headers": {"Content-Type": content_types.TEXT_HTML, "Cache-Control": "no-store"}}
     return app.resolve(event, context)

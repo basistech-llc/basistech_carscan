@@ -71,7 +71,7 @@ brivo-changes:
 # The profile and region are explicit even under Makefile.dev's local defaults.
 .PHONY: brivo-refresh store-and-write-plates
 brivo-refresh store-and-write-plates: bin/DynamoDBLocal.jar
-	@poetry run python -u -m tools.brivo_refresh
+	@poetry run python -u -m tools.brivo_refresh $(ARGS)
 
 ################################################################
 

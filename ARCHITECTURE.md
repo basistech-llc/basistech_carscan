@@ -1,210 +1,168 @@
-# CarScan Architecture Documentation
+# CarScan architecture
+
+CarScan reads a license plate from a phone photo and shows whose car it is.
+It runs as one AWS Lambda function behind an API Gateway HTTP API. Gemini 4
+Hydrogen on Vertex AI reads the photo. The owner comes from a saved copy of
+the Brivo roster, so lookups continue while Brivo is down.
+
+Setup, commands and operating procedures are in the [README](README.md).
+Open problems are tracked in [GitHub issues](https://github.com/basistech-llc/basistech_carscan/issues).
 
 ## Overview
 
-CarScan is a serverless license plate recognition (LPR) application built on AWS Lambda. It allows users to scan license plates using their mobile device camera, reads plates with Gemini 4 Hydrogen on Vertex AI, and checks for a unique exact match in the saved DynamoDB roster.
-
-## System Architecture
-
-### High-Level Flow
-
 ```
-User (Mobile Browser)
-    ↓
-API Gateway HTTP API
-    ↓
-Lambda Function (main.py)
-    ↓
-├─→ Unauthenticated: GET / → landing page (Google Login)
-├─→ GET /auth/login → redirect to Google OIDC
-├─→ GET /ver → public plain-text release and Python details (Eastern timestamps)
-├─→ GET /auth/callback → exchange code, set user_session cookie, redirect to /
-├─→ Authenticated: GET / → camera app (camera.html)
-├─→ Authentication Middleware (user_session cookie, set after OIDC)
-├─→ API Routes (carscan.py)
-│   ├─→ /api/upload-url (presigned S3 URL)
-│   ├─→ /api/status/<job_id> (polling endpoint)
-│   ├─→ /api/history (user scan history)
-│   └─→ /api/manual (manual plate entry)
-│
-└─→ S3 Upload Trigger (EventBridge)
-    ↓
-    Async LPR Processing
-    ├─→ Vertex AI (Gemini 4 Hydrogen)
-    ├─→ DynamoDB (cached roster lookup)
-    └─→ DynamoDB (save result)
+Phone or desktop browser
+    │
+    ├─→ API Gateway ─→ Lambda (main.py)
+    │                    ├─→ public pages, sign-in with Google
+    │                    └─→ /api/* (carscan.py) ─→ DynamoDB
+    │
+    └─→ S3 uploads/ (presigned POST)
+             │
+             └─→ EventBridge ─→ Lambda ─→ Gemini reads the plate
+                                       ─→ DynamoDB: match roster, save result
+
+EventBridge schedules ─→ Lambda ─→ every six hours: Brivo roster, Google prices
+                                ─→ every five minutes: keep warm and prepare sign-in
 ```
 
-### Components
+| File | Purpose |
+| --- | --- |
+| `src/app/main.py` | Lambda entry point, pages, sign-in routes, session check |
+| `src/app/carscan.py` | `/api` routes, photo processing, roster refresh |
+| `src/app/plates.py` | Plate parsing, field repair, roster size check |
+| `src/app/brivo.py` | Brivo client and roster download |
+| `src/app/gemini.py` | Prompt, model call and validated reading |
+| `src/app/usage.py` | Gemini usage records and price estimates |
+| `src/app/audit.py` | Operator audit log |
+| `src/app/retention.py` | Five-year expiry of scan history |
+| `src/app/oidc.py` | Google sign-in |
+| `src/app/static/camera.js` | Camera, upload, history, roster and usage tabs |
 
-#### 1. Frontend (Client-Side)
-- **Location**: `src/app/templates/camera.html`, `src/app/static/camera.js`
-- **Technology**: Vanilla JavaScript, HTML5 Camera API
-- **Functionality**:
-  - Camera access and video stream
-  - Image capture and upload to S3
-  - Polling for scan results
-  - Manual plate entry
-  - Scan history display
+## Routes
 
-#### 2. API Gateway & Lambda
-- **Entry Point**: `src/app/main.py::lambda_handler`
-- **Framework**: AWS Lambda Powertools (HTTP Resolver)
-- **Routing**:
-  - HTTP API requests → `APIGatewayHttpResolver`
-  - S3 EventBridge events → `handle_s3_event()`
-  - Five-minute scheduled event → heartbeat only
-  - Midnight and noon UTC → independent pricing and roster refreshes
-  - Authenticated `GET /api/usage?period=30d|6m` → aggregate Gemini usage
-    from the `llm#gemini` partition. The `prices` row stores standard global
-    rates. Each `call#<UTC time>#<ID>` row stores timing, usage and cost.
-    Desktop writes and retries stay in DynamoDB Local on port 18430.
-    AWS and desktop usage are separate, as is scan history.
+`lambda_handler` sends S3 events to `handle_s3_event`, the six-hour schedule
+to `refresh_carscan`, and everything else to the HTTP router.
 
-#### 3. Authentication (OIDC with Google)
-- Require a verified email and matching Google Workspace hosted domain from
-  `src/app/constants.py`. The sole allowed domain is `basistech.com`.
-- **Method**: Google OIDC provider; session stored in `user_session` cookie after login
-- **Implementation**: `src/app/oidc.py` (discovery, auth URL, token exchange, ID token verification); `main.py` routes `/auth/login`, `/auth/callback` and `check_auth` middleware
-- **Config**: JSON in AWS Secrets Manager at `GOOGLE_SECRET_ARN` (client_id, client_secret, redirect_uri; optional oidc_discovery_endpoint, defaults to Google)
-- **Landing**: Unauthenticated users see `landing.html` with "Google Login" button; authenticated users see camera app at `/`
+| Route | Sign-in | Purpose |
+| --- | --- | --- |
+| `GET /` | No | Sign-in page, or the scanner when signed in |
+| `GET /auth/login`, `/auth/callback`, `/auth/logout` | No | Google sign-in and sign-out |
+| `GET /ver`, `/version` | No | Release details as text, version as JSON |
+| `GET /static/...` | No | JavaScript, styles and icon. These requests are not logged |
+| `GET /api/upload-url` | Yes | Presigned S3 POST and job ID |
+| `GET /api/status?job_id=` | Yes | Result of one photo scan |
+| `GET /api/history` | Yes | The signed-in user's scans |
+| `DELETE /api/scan` | Yes | Delete one scan and its photo |
+| `GET /api/image-url` | Yes | Temporary link to a scan photo |
+| `GET` or `POST /api/all-plates` | Yes | Roster plates and names, optionally filtered by a POSTed query, with the refresh time |
+| `POST /api/manual` | Yes | Look up a typed plate |
+| `GET /api/usage?period=30d\|6m` | Yes | Gemini calls and estimated cost |
 
-#### 4. API Routes (`carscan.py`)
-- **Router**: AWS Lambda Powertools Router
-- **Endpoints**:
-  - `GET /api/upload-url`: Generates presigned S3 POST URL with user metadata
-  - `GET /api/status/<job_id>`: Polls DynamoDB for scan completion
-  - `GET /api/history`: Returns last 50 scans for authenticated user
-  - `POST /api/manual`: Manually enter plate and check the saved roster
+## Scanning a photo
 
-#### 5. Asynchronous Processing
-- **Trigger**: S3 EventBridge notification on object creation
-- **Handler**: `handle_s3_event()` in `carscan.py`
-- **Steps**:
-  1. Check the upload metadata and claim the job conditionally in DynamoDB
-  2. Send the JPEG and optional plate hints to Gemini using AWS federation
-  3. Record timing, tokens and estimated cost. Validate the plate and state
-  4. Match against the saved roster without changing the observed number
-  5. Save the result under the original job ID. For a readable plate, copy the
-     photo to `uploads/<unix-ms>-<plate>-<uploader>.jpg`, conditionally update
-     `image_key` in DynamoDB, then remove the source. Ignore copy events.
+1. The browser fits the photo into a 640 × 480 JPEG, requests a presigned POST,
+   and uploads directly to S3. It then polls `/api/status` for up to 65 seconds.
+2. EventBridge delivers the upload to Lambda. A conditional DynamoDB write
+   claims the job, so duplicate events do not repeat it. Another delivery can
+   take over a claim after 60 seconds.
+3. Lambda sends the photo and the roster's plate numbers, without names, to
+   Gemini. Credentials come from AWS through workload identity federation.
+4. The plate must match exactly one roster owner after normalization. The
+   number that was read is never replaced by a similar registered one.
+5. The result is saved under the original job ID. A readable plate also
+   renames the photo to include the plate and the uploader.
 
-#### 6. AWS Services
+A typed plate skips S3 and Gemini. The server keeps its letters and digits,
+drops everything else, and accepts 1 to 10 characters.
 
-##### S3 (UploadBucket)
-- **Purpose**: Store uploaded license plate images
-- **Configuration**: EventBridge notifications enabled
-- **Lifecycle**: Images stored with metadata (user email, state)
+## Browser behavior
 
-##### DynamoDB (cala-garage-scans)
-- **Table Structure**:
-  - Partition Key: `user_email` (String)
-  - Sort Key: `sk` (String) - format: `job#<s3_key>` or `job#manual/<timestamp>`
-- **Attributes**:
-  - `plate`: Detected plate number
-  - `state`: State code (MA, VA, NY, etc.)
-  - `result`: Saved roster name or lookup status
-  - `timestamp`: Unix timestamp
-  - `image_key`: S3 key or "manual"
+- The scanner prefers the rear camera. A device without a camera shows only
+  library upload and manual entry. Blocked, busy and other camera failures
+  each show their own message in the page.
+- If the camera stopped in the background, CarScan reloads on return. While a
+  photo is being chosen, a scan is running or a typed plate has not been looked
+  up, it restarts just the camera so the user keeps their work.
+- The roster and usage tables scroll sideways on narrow screens. The roster's
+  heading row stays in view.
+- A photo that cannot be shown reads "Not available". S3 deletes photos after
+  a year, while history lasts five.
 
-##### Google Vertex AI
-- Lambda and the desktop scanner share `src/app/gemini.py`. Lambda uses
-  `src/aws-google.wif` to impersonate the prediction service account with
-  temporary AWS credentials. Desktop users authenticate independently.
-- Scans can return a new plate, an unknown state, an unreadable image or
-  a processing failure. Only readable plates trigger an S3 rename.
+## When something fails
 
-##### Brivo roster refresh
-- **Module**: `src/app/brivo.py`
-- **Function**: `dump_all_plates()`
-- **API**: `https://api.brivo.com/v1/api/users`
-- **Method**: Refresh the DynamoDB roster from user custom fields
-- **Authentication**: API key from AWS Secrets Manager
+| Failure | What happens |
+| --- | --- |
+| Brivo sign-in | Retries after 5, 10, 30 and 60 seconds, then gives up until the next refresh. Rejected credentials are not retried, to avoid locking the account |
+| Brivo read | Each request is retried up to twice. The saved roster stays until a complete download succeeds |
+| Bad Brivo record | Missing fields become empty. Records without a usable ID or detail are skipped and logged without personal data |
+| Roster loses over half its cars | The refresh is rejected and the saved roster stays. After checking Brivo, an operator can accept it with `make brivo-refresh ARGS=--accept-smaller` |
+| No successful refresh for three days | A red banner on every tab gives the date of the last update |
+| Gemini | Temporary transport and service failures, and incomplete or invalid answers, get up to three retries, one second apart. A 50-second budget from the job claim limits request timeouts and whether another attempt can start. Each attempt records usage when DynamoDB is available |
+| Google sign-in unavailable | HTTP requests initialize sign-in on demand. Discovery outages and temporary token or key service failures return a 503 page. The heartbeat initializes sign-in in advance. Uploads and roster refreshes skip it. Failed sign-ins log the HTTP status and standard OAuth error code only |
+| Google price list | Previous prices stay in use |
 
-### Data Flow
+A refresh reads each Brivo user separately and takes about three minutes. The
+Lambda timeout is eight minutes to allow for that and the sign-in retries.
 
-#### Image Upload Flow
-1. User captures image via camera
-2. Frontend requests presigned URL from `/api/upload-url`
-3. Frontend uploads image directly to S3 with metadata
-4. S3 triggers EventBridge notification
-5. Lambda processes image asynchronously
-6. Frontend polls `/api/status/<job_id>` until complete
+## Stored data
 
-#### Manual Entry Flow
-1. User enters plate number manually
-2. Frontend POSTs to `/api/manual`
-3. Lambda checks the saved DynamoDB roster
-4. Result saved to DynamoDB
-5. Response returned immediately
+**DynamoDB `cala-garage-scans`** has partition key `user_email` and sort key `sk`.
 
-### Infrastructure as Code
+| Partition | Sort key | Contents |
+| --- | --- | --- |
+| Uploader's email | `job#uploads/...` or `job#manual/...` | A scan. Expires five years after capture through `expires_at` |
+| `plates` | `plates` | The roster and the time of its last refresh |
+| `llm#gemini` | `call#<time>#<id>` | Time, tokens and cost of one Gemini attempt |
+| `llm#gemini` | `prices` | The current price snapshot |
 
-#### template.yaml (Primary)
-- **Format**: AWS SAM (Serverless Application Model)
-- **Runtime**: Python 3.13 (ARM64)
-- **Features**:
-  - Custom domain configuration
-  - ACM certificate management
-  - Environment-specific mappings (prod/stage)
-  - EventBridge rules for S3 and scheduled events
+**DynamoDB `carscan-audit-log`** has partition key `month` and sort key
+`event_id`. Lambda can only add rows. Operators read it with `make log`.
 
-#### template-gemini.yaml (Alternative)
-- **Format**: AWS SAM
-- **Runtime**: Python 3.9
-- **Features**: Secrets Manager resource creation
-- **Status**: Appears to be an earlier version
+**S3 bucket** holds photos under `uploads/`.
 
-### Security
+**Secrets Manager** holds two JSON secrets. The Google secret contains the
+OAuth client and, as a separate top-level field, `pricing_api_key`. The other
+contains the Brivo credentials.
 
-#### Current Implementation
-- Google OIDC authentication; signed `user_session` cookie with a seven-day browser and server lifetime
-- State parameter signed with HMAC (CSRF/replay); PKCE for code exchange
-- Secrets (Google client, Brivo API key) in AWS Secrets Manager
-- IAM policies restrict Lambda permissions
+## Sign-in and access
 
-#### OIDC state: itsdangerous vs JWT
-We use **itsdangerous.URLSafeTimedSerializer** for the OIDC `state` parameter (signed, time-limited) rather than JWT. Rationale: itsdangerous is purpose-built for this (dumps/loads with `max_age`), has clear exceptions (BadSignature, SignatureExpired), and keeps the code simple. Using JWT for state would remove one dependency but add more manual payload/options and less specific exceptions. Decision: keep itsdangerous unless we explicitly want to drop that dependency. See also `src/app/oidc.py` module docstring.
-
-#### Remaining / Optional
-- CSRF tokens on state-changing API calls
-- Rate limiting; input sanitization
-
-### Dependencies
-
-#### Python Packages (`requirements.txt`)
-- `aws-lambda-powertools==3.24.0`: Framework for Lambda
-- `boto3`: AWS SDK (implicit, not listed)
-- Standard library: `urllib`, `json`, `os`, `time`
-
-#### JavaScript
-- Vanilla JavaScript (no frameworks)
-- Browser APIs: `getUserMedia`, `fetch`, `FormData`
+- Google OIDC with PKCE. The signed `state` value expires and protects the
+  callback against forgery. Only verified accounts in the domains listed in
+  `src/app/constants.py` are accepted.
+- The `user_session` cookie is signed, HTTP-only, SameSite=Lax and lasts seven
+  days. Its key derives from the OAuth configuration, so changing the client or
+  its secret signs everyone out. Changing `pricing_api_key` does not.
+- `state` and the cookie use `itsdangerous` rather than JWT because it handles
+  signing and expiry directly.
+- Application logs omit photo contents, scan results and sign-in email addresses.
+  The separate audit table records actors and lookups.
 
 ## Deployment
 
-### AWS SAM Deployment
-```bash
-make AWS_REGION=us-east-2 sam-deploy
-```
+`template.yaml` is the deployed AWS SAM template: Python 3.13 on ARM64 in
+`us-east-2`, with the domain, certificate, API, function, schedules and upload
+rule. `samconfig.toml` supplies its parameters. Production logs at INFO.
 
-### Environment Variables
-- `LOG_LEVEL`: Logging verbosity
-- `TABLE_NAME`: DynamoDB table name
-- `BUCKET_NAME`: S3 bucket name
-- `GOOGLE_SECRET_ARN`: Secrets Manager ARN for Google OIDC config JSON (client_id, client_secret, redirect_uri)
-- `BRIVO_SECRET_ARN`: Secrets Manager ARN for Brivo API key
+| Variable | Contents |
+| --- | --- |
+| `LOG_LEVEL` | Logging level |
+| `TABLE_NAME`, `BUCKET_NAME` | Scan table and photo bucket |
+| `GOOGLE_SECRET_ARN`, `BRIVO_SECRET_ARN` | Secrets described above |
+| `GOOGLE_CLOUD_PROJECT` | Project billed for Gemini |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Federation settings, `aws-google.wif`. Contains no key |
 
-### Local Development
-- Uses `Makefile.dev` for local DynamoDB and MinIO (S3 clone)
-- SAM Local for API testing
-- Poetry for Python dependency management
+The template does not manage the tables, bucket or log group. These settings
+were made directly in AWS and must be repeated if those resources are recreated:
 
-## Limitations & Known Issues
+- Point-in-time recovery on both tables, covering the last 7 days.
+- Log retention of 60 days on the function's log group.
+- TTL on `expires_at` in both tables.
+- EventBridge notifications and 365-day expiry of `uploads/` on the bucket.
 
-1. **Authentication**: Existing browser-session cookies need a new sign-in to gain seven-day persistence
-2. **Error Handling**: Minimal error handling and user feedback
-3. **Plate Detection**: Simple confidence threshold; no validation or formatting
-4. **Brivo Integration**: Owner information can become stale between roster refreshes
-5. **Frontend**: No loading states, error messages, or retry logic
-6. **Testing**: Test file has import errors and incomplete coverage
+## Tests
+
+`make check` runs the linters, Python tests and JavaScript tests. Python tests
+use DynamoDB Local and MinIO rather than mocks. A local identity provider
+stands in for Google sign-in, and local HTTP servers for Brivo and Gemini.
+JavaScript tests load the real page in jsdom. Real cameras need a device.
