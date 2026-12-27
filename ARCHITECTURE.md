@@ -23,7 +23,7 @@ Phone or desktop browser
                                        ─→ DynamoDB: match roster, save result
 
 EventBridge schedules ─→ Lambda ─→ every six hours: Brivo roster, Google prices
-                                ─→ every five minutes: keep-warm only
+                                ─→ every five minutes: keep warm and prepare sign-in
 ```
 
 | File | Purpose |
@@ -81,9 +81,9 @@ drops everything else, and accepts 1 to 10 characters.
 - The scanner prefers the rear camera. A device without a camera shows only
   library upload and manual entry. Blocked, busy and other camera failures
   each show their own message in the page.
-- If the camera stopped in the background, CarScan reloads on return. During
-  photo selection, manual entry or a scan it restarts just the camera so the
-  user keeps their work.
+- If the camera stopped in the background, CarScan reloads on return. While a
+  photo is being chosen, a scan is running or a typed plate has not been looked
+  up, it restarts just the camera so the user keeps their work.
 - The roster and usage tables scroll sideways on narrow screens. The roster's
   heading row stays in view.
 - A photo that cannot be shown reads "Not available". S3 deletes photos after
@@ -98,8 +98,8 @@ drops everything else, and accepts 1 to 10 characters.
 | Bad Brivo record | Missing fields become empty. Records without a usable ID or detail are skipped and logged without personal data |
 | Roster loses over half its cars | The refresh is rejected and the saved roster stays. After checking Brivo, an operator can accept it with `make brivo-refresh ARGS=--accept-smaller` |
 | No successful refresh for three days | A red banner on every tab gives the date of the last update |
-| Gemini | Temporary transport and service failures get up to three retries, one second apart. A 50-second budget from the job claim limits request timeouts and whether another attempt can start. Each attempt records usage when DynamoDB is available |
-| Google sign-in unavailable | HTTP requests initialize sign-in on demand. Discovery outages and temporary token or key service failures return a 503 page. Scheduled and upload events skip sign-in entirely |
+| Gemini | Temporary transport and service failures, and incomplete or invalid answers, get up to three retries, one second apart. A 50-second budget from the job claim limits request timeouts and whether another attempt can start. Each attempt records usage when DynamoDB is available |
+| Google sign-in unavailable | HTTP requests initialize sign-in on demand. Discovery outages and temporary token or key service failures return a 503 page. The heartbeat initializes sign-in in advance. Uploads and roster refreshes skip it. Failed sign-ins log the HTTP status and standard OAuth error code only |
 | Google price list | Previous prices stay in use |
 
 A refresh reads each Brivo user separately and takes about three minutes. The

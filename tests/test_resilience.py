@@ -21,7 +21,7 @@ import requests
 import conftest as conftest_module
 from conftest import http_event
 from test_carscan import fake_gemini
-from app import brivo, carscan, main, plates, usage
+from app import brivo, carscan, gemini, main, plates, usage
 from app.carscan import table
 
 KEY = {"user_email": "plates", "sk": "plates"}
@@ -94,11 +94,14 @@ def test_refresh_cannot_overwrite_an_intervening_roster(saved_roster):
 
 
 def test_unusable_timestamp_keeps_scanner_and_lookup_available(saved_roster, api_event):
-    table.put_item(Item={**KEY, "plates": [car(1)], "timestamp": "unknown"})
-    response = main.lambda_handler(http_event("GET", "/", api_event["headers"]), None)
-    assert response["statusCode"] == 200 and "update time is unknown" in response["body"]
-    assert carscan.lookup_result("TST001") == "Pat Doe"
-    assert carscan.roster_snapshot()[1] is None
+    for stamp in ({"timestamp": "unknown"}, {}):
+        table.put_item(Item={**KEY, "plates": [car(1)], **stamp})
+        response = main.lambda_handler(http_event("GET", "/", api_event["headers"]), None)
+        assert response["statusCode"] == 200 and "update time is unknown" in response["body"]
+        assert carscan.lookup_result("TST001") == "Pat Doe"
+        assert carscan.roster_snapshot()[1] is None
+    table.delete_item(Key=KEY)
+    assert carscan.roster_warning() == "The roster is not available."
 
 
 def test_banner_appears_after_three_days(saved_roster, api_event):
@@ -221,13 +224,21 @@ def test_gemini_failure_is_bounded(waits, usage_rows, status, attempts):
     assert len(usage_rows()) == attempts
 
 
-def test_invalid_gemini_reading_is_metered_once(waits, usage_rows):
+def test_invalid_gemini_readings_are_retried_and_metered(waits, usage_rows):
     with fake_gemini({**READING, "plate": "??"}, "invalid-reading") as (client, sent):
-        with pytest.raises(ValueError):
+        with pytest.raises(gemini.UnusableAnswer):
             carscan.scan_upload(b"photo", {}, client)
-    assert len(sent) == 1 and not waits
-    record, = usage_rows()
-    assert record["outcome"] == "ValidationError" and record["prompt"] == 120
+    assert len(sent) == 4 and waits == [1, 1, 1]
+    assert [(row["outcome"], row["prompt"]) for row in usage_rows()] == [("UnusableAnswer", 120)] * 4
+
+
+def test_configuration_errors_are_not_retried(waits, usage_rows):
+    def broken(_call, timeout):
+        raise ValueError(f"Bad setting with {timeout}")
+
+    with pytest.raises(ValueError):
+        carscan.read_plate(broken, usage.Rates())
+    assert len(usage_rows()) == 1 and not waits
 
 
 def test_slow_metering_exhausts_retry_budget(monkeypatch, usage_rows):
@@ -314,10 +325,14 @@ requests.get = down
 from app import main
 event = {"version": "2.0", "rawPath": "/", "headers": {}, "requestContext": {"stage": "$default",
          "http": {"method": "GET", "path": "/"}}}
-warm = main.lambda_handler({"source": "aws.events"}, None)
+main.refresh_carscan = main.handle_s3_event = lambda *_: None
+main.lambda_handler({"source": "aws.events", "task": "refresh-carscan"}, None)
+main.lambda_handler({"source": "aws.s3", "detail": {}}, None)
 assert not calls
-page = main.lambda_handler(event, None)
+warm = main.lambda_handler({"source": "aws.events"}, None)
 assert len(calls) == 1
+page = main.lambda_handler(event, None)
+assert len(calls) == 2
 class Incomplete:
     def raise_for_status(self): pass
     def json(self): return {"issuer": "x"}
@@ -327,6 +342,8 @@ class Found:
     def raise_for_status(self): pass
     def json(self): return dict.fromkeys(("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"), "x")
 requests.get = lambda *_, **__: Found()
+main.lambda_handler({"source": "aws.events"}, None)
+requests.get = down  # A warmed instance no longer needs Google for its pages.
 after = main.lambda_handler(event, None)
 print("RESULT", json.dumps([page["statusCode"], "Google is not available" in page["body"], warm, after["statusCode"]]))
 """

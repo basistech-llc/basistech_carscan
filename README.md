@@ -204,7 +204,7 @@ after 60 seconds takes over the job and sends the photo again. Failed scans and 
 photos have separate results. The scanner and manual lookup read the saved
 DynamoDB roster. Only roster refreshes need Brivo.
 
-Temporary Gemini errors can trigger three retries one second apart. The
+Temporary Gemini errors and unusable answers can trigger three retries one second apart. The
 50-second retry budget starts when Lambda claims the job and includes setup
 and usage writes. It limits each request timeout and stops new attempts.
 

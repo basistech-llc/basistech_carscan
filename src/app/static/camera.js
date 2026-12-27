@@ -110,10 +110,18 @@ function cameraStopped({ muted = false } = {}) {
 const CAMERA_RESUME_MS = 1000;
 let resumeTimer;
 let choosingPhoto = false;
+let lookedUpPlate = '';
+
+/** A reload would lose a photo being chosen, a scan in progress or a plate not yet looked up. */
+function workInProgress() {
+  const typed = document.getElementById('manual-plate')?.value;
+  const scanning = scanController && document.getElementById('result-display').classList.contains('processing');
+  return Boolean(choosingPhoto || scanning || (typed && typed !== lookedUpPlate));
+}
 
 function recoverCamera() {
   // A native photo picker may background the page before it delivers the file.
-  if (!choosingPhoto && !scanController && !document.getElementById('manual-plate')?.value) {
+  if (!workInProgress()) {
     window.location.reload();
     return;
   }
@@ -392,7 +400,9 @@ async function manualSearch() {
     }
     if (!res.ok) throw new Error("Manual entry rejected");
     const { data } = await res.json();
-    if (!signal.aborted) showPlate(data);
+    if (signal.aborted) return;
+    lookedUpPlate = text;
+    showPlate(data);
   } catch {
     if (!signal.aborted) showResult("Error", "Could not save manual entry", false);
   }

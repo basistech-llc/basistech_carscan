@@ -105,14 +105,13 @@ def roster_snapshot() -> tuple[list, int | None]:
 def roster_warning() -> str | None:
     """Describe a roster that is missing or over three days old, for the page banner."""
     try:
-        item = table.get_item(Key=ROSTER_KEY, ProjectionExpression="#ts",
-                              ExpressionAttributeNames={"#ts": STAMP}).get("Item", {})
+        reply = table.get_item(Key=ROSTER_KEY, ProjectionExpression="#ts", ExpressionAttributeNames={"#ts": STAMP})
     except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.error("Roster age unavailable (%s)", type(exc).__name__)
         return "The roster is not available."
-    stamp = roster_timestamp(item)
-    if not stamp:
-        return "The roster update time is unknown." if item else "The roster is not available."
+    stamp = roster_timestamp(reply.get("Item", {}))
+    if not stamp:  # A roster saved without a time comes back as an empty item.
+        return "The roster update time is unknown." if "Item" in reply else "The roster is not available."
     if time.time() - stamp <= ROSTER_STALE_SECONDS:
         return None
     updated = datetime.fromtimestamp(stamp, usage.EASTERN)

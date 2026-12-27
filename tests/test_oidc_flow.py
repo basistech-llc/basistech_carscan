@@ -1,3 +1,4 @@
+import io
 import urllib.parse
 from http.cookies import SimpleCookie
 from datetime import datetime, timezone
@@ -22,6 +23,29 @@ def test_token_outage_is_distinct_from_rejected_grant(fake_idp_server, monkeypat
         assert response["statusCode"] == status and not response.get("cookies")
         if status == 503:
             assert "Google is not available" in response["body"] and response["headers"]["Cache-Control"] == "no-store"
+
+
+def test_callback_log_names_the_cause_without_provider_text(fake_idp_server, monkeypatch, caplog):
+    cfg = oidc.load_openid_config(fake_idp_server["discovery"], client_id="test", redirect_uri="https://example.org/")
+    cfg.update(hmac_secret="super-secret-hmac", secret_key="test")
+    monkeypatch.setattr(oidc, "get_oidc_config", lambda: cfg)
+    for error, logged in (("access_denied", "Google returned access_denied"),
+                          ("forged\nline", "Google returned unrecognized error")):
+        event = http_event("GET", "/auth/callback")
+        event["queryStringParameters"] = {"error": error, "error_description": "PRIVATE"}
+        assert lambda_handler(event, {})["statusCode"] == 400
+        assert logged in caplog.text and "PRIVATE" not in caplog.text and "forged" not in caplog.text
+
+
+def test_token_errors_name_only_standard_codes():
+    unknown = "unrecognized error"
+    for body, code in ((b'{"error":"invalid_client","error_description":"PRIVATE"}', "invalid_client"),
+                       (b"<html>", unknown), (b"[]", unknown), (b'{"error":["PRIVATE"]}', unknown),
+                       (b'{"error":"PRIVATE"}', unknown)):
+        reply = requests.Response()
+        reply.status_code = 401
+        reply.raw = io.BytesIO(body)
+        assert oidc.token_error(reply) == f"Token endpoint error 401: {code}"
 
 
 def test_end_to_end_oidc_stateless(fake_idp_server, monkeypatch):

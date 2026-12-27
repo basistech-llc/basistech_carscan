@@ -12,7 +12,7 @@ from google import genai
 from google.genai import types
 import httpx2
 import requests
-from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
 from .plates import parse_plates
 from .usage import Call, MODEL
@@ -32,6 +32,10 @@ A new plate is equally acceptable. Never complete, correct or infer any
 character or state from the roster alone. Roster (plate, optional state):
 """
 
+
+
+class UnusableAnswer(ValueError):
+    """Gemini replied, but with an incomplete or invalid reading."""
 
 
 class Hint(BaseModel):
@@ -75,10 +79,10 @@ def prompt_for(hints: list[Hint]) -> str:
 
 
 def transient_failure(exc: Exception) -> bool:
-    """Retry transport outages and temporary Vertex responses only."""
+    """Retry transport outages, temporary Vertex responses and unusable answers, which can vary between calls."""
     if isinstance(exc, genai.errors.APIError):
         return exc.code in (408, 429, 500, 502, 503, 504)
-    return isinstance(exc, (TimeoutError, TransportError, requests.Timeout, requests.ConnectionError,
+    return isinstance(exc, (UnusableAnswer, TimeoutError, TransportError, requests.Timeout, requests.ConnectionError,
                             httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError))
 
 
@@ -115,5 +119,8 @@ def recognize(client: genai.Client, photo: bytes, prompt: str, call: Call, *, th
         if usage.traffic_type in (None, types.TrafficType.ON_DEMAND):
             call.price()
     if not response.candidates or response.candidates[0].finish_reason != types.FinishReason.STOP:
-        raise ValueError("Incomplete response")
-    return Reading.model_validate_json(response.text or "")
+        raise UnusableAnswer("Incomplete response")
+    try:
+        return Reading.model_validate_json(response.text or "")
+    except ValidationError as exc:
+        raise UnusableAnswer("Invalid reading") from exc

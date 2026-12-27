@@ -38,8 +38,35 @@ OIDC_TIMEOUT = 5
 DISCOVERY_FIELDS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
 
 
-class ProviderUnavailable(RuntimeError):
+# Codes that are safe to log. Anything else in a callback could be written by a stranger.
+OAUTH_ERRORS = frozenset("""
+access_denied admin_policy_enforced deleted_client disabled_client invalid_client invalid_grant invalid_request
+invalid_scope org_internal redirect_uri_mismatch server_error temporarily_unavailable unauthorized_client
+unsupported_grant_type unsupported_response_type
+""".split())
+
+
+class LoginError(RuntimeError):
+    """A failed sign-in. Messages omit provider text and personal data, so they are safe to log."""
+
+
+class ProviderUnavailable(LoginError):
     """The identity provider could not complete a request."""
+
+
+def oauth_error(value) -> str:
+    """Name a standard OAuth error without repeating unrecognized text."""
+    return value if isinstance(value, str) and value in OAUTH_ERRORS else "unrecognized error"
+
+
+def token_error(resp) -> str:
+    """Describe a token endpoint failure by its HTTP status and OAuth error code."""
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    code = body.get("error") if isinstance(body, dict) else None
+    return f"Token endpoint error {resp.status_code}: {oauth_error(code)}"
 
 
 def _normalize_google_secret(payload: dict) -> dict:
@@ -184,11 +211,11 @@ def handle_oidc_redirect_stateless(
     """
     # 1) Validate redirect params
     if "error" in callback_params:
-        raise RuntimeError(f"OIDC error: {callback_params.get('error')} - {callback_params.get('error_description')}")
+        raise LoginError(f"Google returned {oauth_error(callback_params['error'])}")
     code  = callback_params.get("code")
     state = callback_params.get("state")
     if not code or not state:
-        raise RuntimeError("Missing 'code' or 'state'.")
+        raise LoginError("Missing 'code' or 'state'.")
 
     # 2) Unpack & verify state (stateless)
     s = _state_serializer(openid_config['hmac_secret'])
@@ -222,9 +249,9 @@ def handle_oidc_redirect_stateless(
     }
     resp = requests.post(token_endpoint, data=data, timeout=OIDC_TIMEOUT)
     if resp.status_code in (408, 429) or resp.status_code >= 500:
-        raise ProviderUnavailable(f"Token endpoint error {resp.status_code}")
+        raise ProviderUnavailable(token_error(resp))
     if resp.status_code != 200:
-        raise RuntimeError(f"Token endpoint error {resp.status_code}")
+        raise LoginError(token_error(resp))
     token_set = resp.json()
 
     id_token = token_set.get("id_token") if isinstance(token_set, dict) else None
@@ -244,7 +271,7 @@ def handle_oidc_redirect_stateless(
         options={"require": ["exp", "iat", "iss", "aud", "sub"]},
     )
     if claims.get("nonce") != expected_nonce:
-        raise RuntimeError("Nonce mismatch.")
+        raise LoginError("Nonce mismatch.")
 
     # 5) Minimal profile/email extraction
     user = {

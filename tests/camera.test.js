@@ -426,6 +426,34 @@ test('camera recovery preserves a picker selection and an unfinished manual entr
   page.dom.window.close();
 });
 
+test('the page reloads again once a lookup has finished', async () => {
+  const tracks = [];
+  let finish;
+  const page = await openPage({
+    camera: async () => { tracks.push(track()); return streamOf(tracks.at(-1)); },
+    fetch: () => new Promise(resolve => { finish = resolve; })
+  });
+  const { document, Event } = page.dom.window;
+  const returnToStoppedCamera = async () => {
+    tracks.at(-1).readyState = 'ended';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await pause(20);
+    return page.reloads;
+  };
+  const field = page.get('manual-plate');
+  field.value = 'BAD';
+  for (const [body, status, reloads] of [[{ error: 'Enter letters' }, 400, 0], [{ data: { plate: 'BAD' } }, 200, 1]]) {
+    const lookup = page.dom.window.manualSearch();
+    assert.equal(await returnToStoppedCamera(), 0); // Still waiting for the answer.
+    finish(await reply(body, status));
+    await lookup;
+    assert.equal(await returnToStoppedCamera(), reloads);
+  }
+  field.value = 'NEXT';
+  assert.equal(await returnToStoppedCamera(), 1);
+  page.dom.window.close();
+});
+
 test('an ended or muted camera is restarted instead of scanning its last frame', async () => {
   const items = [];
   const sent = [];

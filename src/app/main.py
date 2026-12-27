@@ -51,7 +51,17 @@ def load_cookie_signer():
         return None
 
 
-_cookie_signer = None  # Background events never need OIDC discovery.
+_cookie_signer = None  # Uploads and refreshes never need OIDC discovery.
+
+
+def cookie_signer_ready() -> bool:
+    """Load the signer once per instance. Try again later if Google could not be reached."""
+    global _cookie_signer  # pylint: disable=global-statement
+    if _cookie_signer is None:
+        _cookie_signer = load_cookie_signer()
+    return _cookie_signer is not None
+
+
 GOOGLE_UNAVAILABLE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CarScan</title></head>
@@ -184,7 +194,7 @@ def auth_callback() -> Response:
         )
         email = workspace_email(result["claims"])
     except Exception as exc:  # pylint: disable=broad-except
-        logger.error("OIDC callback failed (%s)", type(exc).__name__)
+        logger.error("OIDC callback failed (%s)", exc if isinstance(exc, oidc_module.LoginError) else type(exc).__name__)
         Event(action="login", actor=None, outcome="failed").write(dynamodb)
         if isinstance(exc, (requests.RequestException, oidc_module.ProviderUnavailable, jwt.PyJWKClientConnectionError)):
             return Response(status_code=503, content_type=content_types.TEXT_HTML, headers=NO_STORE, body=GOOGLE_UNAVAILABLE)
@@ -414,12 +424,10 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Any:
     if event.get("source") == "aws.events":
         if event.get("task") == "refresh-carscan":
             return refresh_carscan()
+        cookie_signer_ready()  # A warm instance keeps serving signed-in users if Google then fails.
         return {"warmed": True}
 
-    global _cookie_signer  # pylint: disable=global-statement
-    if _cookie_signer is None:
-        _cookie_signer = load_cookie_signer()
-    if _cookie_signer is None:
+    if not cookie_signer_ready():
         return {"statusCode": 503, "body": GOOGLE_UNAVAILABLE,
                 "headers": {"Content-Type": content_types.TEXT_HTML, "Cache-Control": "no-store"}}
     return app.resolve(event, context)
